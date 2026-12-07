@@ -22,3 +22,12 @@ add_test(NAME e2e_tiny_llama_forward
          COMMAND test_tiny_llama_forward
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 set_tests_properties(e2e_tiny_llama_forward PROPERTIES LABELS e2e)
+
+add_executable(test_runtime_generate test_runtime_generate.c)
+target_link_libraries(test_runtime_generate PRIVATE hb_runtime)
+hb_apply_common(test_runtime_generate)
+
+add_test(NAME e2e_runtime_generate
+         COMMAND test_runtime_generate
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(e2e_runtime_generate PROPERTIES LABELS e2e)

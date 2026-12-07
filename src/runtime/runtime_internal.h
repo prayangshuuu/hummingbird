@@ -56,6 +56,12 @@ typedef struct hbi_runtime_session {
 
     /* Execution state */
     struct hbi_exec_context *exec_ctx;
+    float *logits;
+    uint32_t logits_vocab;
+    uint32_t n_past;
+    uint32_t eos_list[8];
+    uint32_t eos_count;
+    hbi_runtime_stats stats;
     uint32_t prefill_tokens;
     uint64_t total_tokens_generated;
 } hbi_runtime_session;

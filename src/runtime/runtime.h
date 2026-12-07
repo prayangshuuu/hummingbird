@@ -21,11 +21,30 @@ typedef enum hbi_sampler_type {
     HBI_SAMPLER_TOP_P = 2
 } hbi_sampler_type;
 
+typedef enum hbi_stop_reason {
+    HBI_STOP_NONE = 0,
+    HBI_STOP_EOS,
+    HBI_STOP_LENGTH,
+    HBI_STOP_CANCELLED,
+    HBI_STOP_CONTEXT_FULL
+} hbi_stop_reason;
+
+typedef struct hbi_runtime_stats {
+    uint32_t prefill_tokens;
+    uint32_t generated_tokens;
+    uint64_t prefill_time_ns;
+    uint64_t decode_time_ns;
+    hbi_stop_reason stop_reason;
+} hbi_runtime_stats;
+
 typedef struct hbi_runtime_config {
     uint32_t max_new_tokens;
     bool greedy;
+    bool keep_context;
     uint32_t eos_token_id;
-    hbi_sampler_type sampler; // Added for HBI_SAMPLER_GREEDY etc.
+    const uint32_t *eos_ids;
+    uint32_t n_eos;
+    hbi_sampler_type sampler; /* Added for HBI_SAMPLER_GREEDY etc. */
 } hbi_runtime_config;
 
 /* Forward declarations */
@@ -44,6 +63,7 @@ hbi_status hbi_runtime_session_create(const hbi_load_session *model,
 void hbi_runtime_session_destroy(hbi_runtime_session *s);
 hbi_status hbi_session_cancel(hbi_runtime_session *s);
 hbi_status hbi_session_reset(hbi_runtime_session *s);
+hbi_status hbi_runtime_session_stats(const hbi_runtime_session *s, hbi_runtime_stats *out);
 
 /* Human-readable module name. Never NULL. */
 const char *hbi_runtime_name(void);

@@ -1,4 +1,5 @@
 #include "adapter/adapter.h"
+#include "adapter/adapter_llama.h"
 #include "backend/backend.h"
 #include "executor/executor_internal.h"
 #include "graph/graph.h"
@@ -11,10 +12,13 @@
 #include "runtime/pipeline.h"
 #include "runtime/runtime.h"
 #include "runtime/runtime_internal.h"
+#include "runtime/sampler.h"
 #include "runtime/session.h"
 
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 hbi_status hbi_format_safetensors_register(void);
 
@@ -127,86 +131,6 @@ static const hbi_model_adapter g_stub_adapter = {
     .build_graph = stub_adapter_build_graph,
 };
 
-static hbi_status stub_backend_init(void) {
-    return HBI_OK;
-}
-
-static void stub_backend_shutdown(void) {
-}
-
-static hbi_status stub_backend_caps(hbi_backend_capabilities *out) {
-    if (!out) {
-        return HBI_ERR_INVALID_ARG;
-    }
-    memset(out, 0, sizeof(*out));
-    return HBI_OK;
-}
-
-static hbi_status stub_backend_create_ctx(hbi_allocator *alloc, hbi_backend_context **out) {
-    (void)alloc;
-    *out = (hbi_backend_context *)0x1;
-    return HBI_OK;
-}
-
-static void stub_backend_destroy_ctx(hbi_backend_context *ctx) {
-    (void)ctx;
-}
-
-static hbi_status stub_backend_execute(hbi_backend_context *ctx, const hbi_backend_command *cmd) {
-    (void)ctx;
-    (void)cmd;
-    return HBI_OK;
-}
-
-static hbi_status stub_backend_sync(hbi_backend_context *ctx) {
-    (void)ctx;
-    return HBI_OK;
-}
-
-static const hbi_backend g_stub_backend = {
-    .abi_version = HBI_BACKEND_ABI_VERSION,
-    .name = "runtime_test_stub_cpu",
-    .init = stub_backend_init,
-    .shutdown = stub_backend_shutdown,
-    .get_capabilities = stub_backend_caps,
-    .create_context = stub_backend_create_ctx,
-    .destroy_context = stub_backend_destroy_ctx,
-    .execute = stub_backend_execute,
-    .sync = stub_backend_sync,
-};
-
-static hbi_status stub_copy_ws(const hbi_kernel_args *args, size_t *out_bytes) {
-    (void)args;
-    *out_bytes = 0;
-    return HBI_OK;
-}
-
-static hbi_status stub_copy_run(const hbi_kernel_args *args, hbi_kernel_workspace *ws) {
-    (void)args;
-    (void)ws;
-    return HBI_OK;
-}
-
-static const hbi_dtype g_fp16_dtype[] = {HBI_DTYPE_FP16};
-static const hbi_kernel g_stub_copy_fp16 = {
-    .op = HBI_KERNEL_OP_COPY,
-    .name = "runtime_test_stub.copy.fp16",
-    .device = HBI_TENSOR_DEVICE_CPU,
-    .supported_dtypes = g_fp16_dtype,
-    .num_dtypes = 1,
-    .layout_flags = HBI_KERNEL_LAYOUT_ANY,
-    .workspace_size = stub_copy_ws,
-    .run = stub_copy_run,
-};
-
-static void noop_on_text(const char *text, void *ud) {
-    (void)text;
-    int *calls = (int *)ud;
-    if (calls) {
-        (*calls)++;
-    }
-}
-
 static void test_session_destroy_with_single_matmul_no_leak(void) {
     hbi_format_handler_registry_clear();
     HBI_CHECK_EQ_INT(hbi_format_safetensors_register(), HBI_OK);
@@ -248,55 +172,211 @@ static void test_pipeline_reset_frees_planner_no_leak(void) {
     hbi_runtime_session_destroy(session);
 }
 
-static void test_generate_gqa_head_dim_and_sampler_error(void) {
-    hbi_kernel_registry_clear();
-    HBI_CHECK_EQ_INT(hbi_kernel_register(&g_stub_copy_fp16), HBI_OK);
-    if (hbi_backend_count() == 0) {
-        HBI_CHECK_EQ_INT(hbi_backend_register(&g_stub_backend), HBI_OK);
-    }
+typedef struct tok_collector {
+    uint32_t ids[64];
+    uint32_t count;
+    hbi_runtime_session *cancel_after_session;
+    uint32_t cancel_at_count;
+} tok_collector;
 
+static void collect_text_cb(const char *text, void *ud) {
+    tok_collector *c = (tok_collector *)ud;
+    if (!c || !text || c->count >= 64) {
+        return;
+    }
+    unsigned int val = 0;
+    if (sscanf(text, "<%u>", &val) == 1) {
+        c->ids[c->count++] = (uint32_t)val;
+    }
+    if (c->cancel_after_session && c->count >= c->cancel_at_count) {
+        hbi_session_cancel(c->cancel_after_session);
+    }
+}
+
+static void collect_token_cb(uint32_t tok_id, const char *text, void *ud) {
+    (void)text;
+    tok_collector *c = (tok_collector *)ud;
+    if (!c || c->count >= 64) {
+        return;
+    }
+    c->ids[c->count++] = tok_id;
+    if (c->cancel_after_session && c->count >= c->cancel_at_count) {
+        hbi_session_cancel(c->cancel_after_session);
+    }
+}
+
+static void test_sampler_and_unsupported_adapter(void) {
+    /* hbi_sampler_greedy fails with HBI_ERR_UNSUPPORTED on non-FP32 logits. */
+    hbi_tensor fp16_logits = {0};
+    uint16_t raw[4] = {0};
+    hbi_shape s14;
+    HBI_CHECK_EQ_INT(hbi_shape_init(&s14, (int64_t[]){1, 4}, 2), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&fp16_logits, HBI_DTYPE_FP16, &s14, raw, sizeof(raw)),
+                     HBI_OK);
+    uint32_t out_tok = 0;
+    HBI_CHECK_EQ_INT(hbi_sampler_greedy(&fp16_logits, &out_tok), HBI_ERR_UNSUPPORTED);
+
+    /* Session whose adapter lacks direct forward() rejects hbi_runtime_generate. */
     hbi_allocator *alloc = hbi_allocator_system();
     hbi_runtime_session *session = NULL;
     HBI_CHECK_EQ_INT(hbi_runtime_session_create(NULL, NULL, NULL, NULL, alloc, &session), HBI_OK);
-
-    /* Non-NULL model/adapter pointers satisfy generate()'s guard; stream_engine stays NULL. */
     session->model = (const hbi_load_session *)0x1;
     session->adapter = &g_stub_adapter;
-    session->descriptor.num_layers = 2;
-    session->descriptor.hidden_size = 64;
-    session->descriptor.num_attention_heads = 4;
-    session->descriptor.num_kv_heads = 2;
+    session->model_ctx = (hbi_model_context *)0x1;
 
-    /* Prepare an exec_ctx whose output tensor is FP16 so hbi_sampler_greedy fails
-     * with HBI_ERR_UNSUPPORTED and generate() must propagate that error. */
-    struct hbi_exec_context exec_ctx;
-    memset(&exec_ctx, 0, sizeof(exec_ctx));
-    hbi_value_state vals[2] = {0};
-    hbi_tensor t0 = {0}, t1 = {0};
-    uint16_t buf0[4] = {0}, buf1[4] = {0};
-    hbi_shape s14;
-    HBI_CHECK_EQ_INT(hbi_shape_init(&s14, (int64_t[]){1, 4}, 2), HBI_OK);
-    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&t0, HBI_DTYPE_FP16, &s14, buf0, sizeof(buf0)), HBI_OK);
-    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&t1, HBI_DTYPE_FP16, &s14, buf1, sizeof(buf1)), HBI_OK);
-    vals[0].tensor = &t0;
-    vals[1].tensor = &t1;
-    exec_ctx.values = vals;
-    exec_ctx.num_values = 2;
-    session->exec_ctx = &exec_ctx;
-
-    int text_calls = 0;
-    hbi_status st = hbi_runtime_generate(session, "hi", noop_on_text, &text_calls);
-    HBI_CHECK_EQ_INT(st, HBI_ERR_UNSUPPORTED);
-    HBI_CHECK_EQ_INT(text_calls, 0);
-    HBI_CHECK(session->kv_ctx != NULL);
-    HBI_CHECK_EQ_INT(session->kv_ctx->k_shape.dims[1], 2);
-    HBI_CHECK_EQ_INT(session->kv_ctx->k_shape.dims[3], 16);
+    HBI_CHECK_EQ_INT(hbi_runtime_generate(session, "hi", NULL, NULL), HBI_ERR_UNSUPPORTED);
 
     session->model = NULL;
     session->adapter = NULL;
-    session->exec_ctx = NULL;
+    session->model_ctx = NULL;
     hbi_runtime_session_destroy(session);
-    hbi_kernel_registry_clear();
+}
+
+static void test_runtime_generate_controls_tiny_llama(void) {
+    hbi_format_handler_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_format_safetensors_register(), HBI_OK);
+    hbi_adapter_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_register(), HBI_OK);
+
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_load_options opts = {.model_path = "tests/fixtures/tiny_llama",
+                           .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
+    hbi_load_session *model = NULL;
+    HBI_CHECK_EQ_INT(hbi_model_load(&opts, alloc, &model), HBI_OK);
+
+    const hbi_model_adapter *adapter = NULL;
+    HBI_CHECK_EQ_INT(hbi_adapter_resolve(model, &adapter), HBI_OK);
+
+    /* 1. Default EOS resolved from config.json + empty prompt rejection + text <id> generation. */
+    hbi_runtime_config cfg = {
+        .max_new_tokens = 6,
+        .greedy = true,
+    };
+    hbi_runtime_session *s = NULL;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, NULL, &cfg, alloc, &s), HBI_OK);
+    HBI_CHECK_EQ_INT(s->eos_count, 1);
+    HBI_CHECK_EQ_INT(s->eos_list[0], 2);
+
+    HBI_CHECK_EQ_INT(hbi_runtime_generate(s, "", NULL, NULL), HBI_ERR_INVALID_ARG);
+    HBI_CHECK_EQ_INT(hbi_runtime_generate(s, NULL, NULL, NULL), HBI_ERR_INVALID_ARG);
+
+    /* Run 6 greedy steps for prompt token [1] via "\x01" text path and check stats. */
+    tok_collector col_text;
+    memset(&col_text, 0, sizeof(col_text));
+    HBI_CHECK_EQ_INT(hbi_runtime_generate(s, "\x01", collect_text_cb, &col_text), HBI_OK);
+    HBI_CHECK_EQ_INT(col_text.count, 6);
+    hbi_runtime_stats stats;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_stats(s, &stats), HBI_OK);
+    HBI_CHECK_EQ_INT(stats.prefill_tokens, 1);
+    HBI_CHECK_EQ_INT(stats.generated_tokens, 6);
+    HBI_CHECK_EQ_INT(stats.stop_reason, HBI_STOP_LENGTH);
+
+    /* 2. Cancel from inside callback stops cleanly at count == 3. */
+    tok_collector col_cancel;
+    memset(&col_cancel, 0, sizeof(col_cancel));
+    col_cancel.cancel_after_session = s;
+    col_cancel.cancel_at_count = 3;
+    uint32_t tok1 = 1u;
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_tokens(s, &tok1, 1, collect_token_cb, &col_cancel),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(col_cancel.count, 3);
+    HBI_CHECK_EQ_INT(col_cancel.ids[0], col_text.ids[0]);
+    HBI_CHECK_EQ_INT(col_cancel.ids[2], col_text.ids[2]);
+    HBI_CHECK_EQ_INT(hbi_runtime_session_stats(s, &stats), HBI_OK);
+    HBI_CHECK_EQ_INT(stats.stop_reason, HBI_STOP_CANCELLED);
+    HBI_CHECK_EQ_INT(hbi_session_reset(s), HBI_OK);
+    hbi_runtime_session_destroy(s);
+
+    /* 3. EOS set stops early when generated token hits col_text.ids[2]. */
+    uint32_t eos_arr[2] = {999u, col_text.ids[2]};
+    hbi_runtime_config eos_cfg = {
+        .max_new_tokens = 10,
+        .greedy = true,
+        .eos_ids = eos_arr,
+        .n_eos = 2,
+    };
+    HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, NULL, &eos_cfg, alloc, &s),
+                     HBI_OK);
+    tok_collector col_eos;
+    memset(&col_eos, 0, sizeof(col_eos));
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_tokens(s, &tok1, 1, collect_token_cb, &col_eos), HBI_OK);
+    HBI_CHECK_EQ_INT(col_eos.count, 2);
+    HBI_CHECK_EQ_INT(col_eos.ids[0], col_text.ids[0]);
+    HBI_CHECK_EQ_INT(col_eos.ids[1], col_text.ids[1]);
+    HBI_CHECK_EQ_INT(hbi_runtime_session_stats(s, &stats), HBI_OK);
+    HBI_CHECK_EQ_INT(stats.stop_reason, HBI_STOP_EOS);
+    hbi_runtime_session_destroy(s);
+
+    /* 4. Continue mode: two keep_context calls == single call over concatenation. */
+    uint32_t unused_eos = 9999u;
+    hbi_runtime_config cont_cfg = {
+        .max_new_tokens = 2,
+        .greedy = true,
+        .keep_context = true,
+        .eos_ids = &unused_eos,
+        .n_eos = 1,
+    };
+    hbi_runtime_session *sc = NULL;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, NULL, &cont_cfg, alloc, &sc),
+                     HBI_OK);
+
+    uint32_t part1[] = {1, 42};
+    tok_collector c_p1;
+    memset(&c_p1, 0, sizeof(c_p1));
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_tokens(sc, part1, 2, collect_token_cb, &c_p1), HBI_OK);
+    HBI_CHECK_EQ_INT(c_p1.count, 2);
+    HBI_CHECK_EQ_INT(sc->n_past, 4);
+
+    sc->config.max_new_tokens = 5;
+    uint32_t part2[] = {7, 128, 19};
+    tok_collector c_p2;
+    memset(&c_p2, 0, sizeof(c_p2));
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_tokens(sc, part2, 3, collect_token_cb, &c_p2), HBI_OK);
+    HBI_CHECK_EQ_INT(c_p2.count, 5);
+
+    uint32_t concat[] = {1, 42, c_p1.ids[0], c_p1.ids[1], 7, 128, 19};
+    hbi_runtime_config ref_cfg = {
+        .max_new_tokens = 5,
+        .greedy = true,
+        .keep_context = false,
+        .eos_ids = &unused_eos,
+        .n_eos = 1,
+    };
+    hbi_runtime_session *sr = NULL;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, NULL, &ref_cfg, alloc, &sr),
+                     HBI_OK);
+    tok_collector c_ref;
+    memset(&c_ref, 0, sizeof(c_ref));
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_tokens(sr, concat, 7, collect_token_cb, &c_ref), HBI_OK);
+    HBI_CHECK_EQ_INT(c_ref.count, 5);
+    for (uint32_t i = 0; i < 5; i++) {
+        HBI_CHECK_EQ_INT(c_p2.ids[i], c_ref.ids[i]);
+    }
+    hbi_runtime_session_destroy(sr);
+
+    /* 5. Context-full stop: fill up to max_seq_length (128). */
+    HBI_CHECK_EQ_INT(hbi_session_reset(sc), HBI_OK);
+    uint32_t big_prompt[125];
+    for (uint32_t i = 0; i < 125; i++) {
+        big_prompt[i] = (i % 10u) + 1u;
+    }
+    sc->config.max_new_tokens = 10;
+    tok_collector c_full;
+    memset(&c_full, 0, sizeof(c_full));
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_tokens(sc, big_prompt, 125, collect_token_cb, &c_full),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(c_full.count, 4); /* prefill 125, emits at n_past=125,126,127,128 -> stop */
+    HBI_CHECK_EQ_INT(hbi_runtime_session_stats(sc, &stats), HBI_OK);
+    HBI_CHECK_EQ_INT(stats.stop_reason, HBI_STOP_CONTEXT_FULL);
+    HBI_CHECK_EQ_INT(sc->n_past, 128);
+    /* Subsequent generate on full context rejects excess prompt cleanly. */
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_tokens(sc, &tok1, 1, collect_token_cb, &c_full),
+                     HBI_ERR_INVALID_ARG);
+
+    hbi_runtime_session_destroy(sc);
+    hbi_model_load_session_destroy(model);
+    hbi_adapter_registry_clear();
+    hbi_format_handler_registry_clear();
 }
 
 int main(void) {
@@ -310,6 +390,7 @@ int main(void) {
     HBI_RUN(test_config_defaults);
     HBI_RUN(test_session_destroy_with_single_matmul_no_leak);
     HBI_RUN(test_pipeline_reset_frees_planner_no_leak);
-    HBI_RUN(test_generate_gqa_head_dim_and_sampler_error);
+    HBI_RUN(test_sampler_and_unsupported_adapter);
+    HBI_RUN(test_runtime_generate_controls_tiny_llama);
     return HBI_TEST_END();
 }

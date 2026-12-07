@@ -15,6 +15,7 @@
 #include "stream/stream.h"
 
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ── Default config ───────────────────────────────────────────────────── */
@@ -27,6 +28,67 @@ static void apply_default_config(hbi_runtime_config *cfg) {
     if (cfg->greedy) {
         cfg->sampler = HBI_SAMPLER_GREEDY;
     }
+}
+
+static void add_eos_id(hbi_runtime_session *s, uint32_t id) {
+    if (s->eos_count >= HB_ARRAY_LEN(s->eos_list)) {
+        return;
+    }
+    for (uint32_t i = 0; i < s->eos_count; i++) {
+        if (s->eos_list[i] == id) {
+            return;
+        }
+    }
+    s->eos_list[s->eos_count++] = id;
+}
+
+static void parse_eos_csv(hbi_runtime_session *s, const char *str) {
+    if (!str || str[0] == '\0') {
+        return;
+    }
+    const char *p = str;
+    while (*p != '\0' && s->eos_count < HB_ARRAY_LEN(s->eos_list)) {
+        while (*p == ' ' || *p == ',' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        char *end = NULL;
+        unsigned long val = strtoul(p, &end, 10);
+        if (end == p) {
+            break;
+        }
+        add_eos_id(s, (uint32_t)val);
+        p = end;
+    }
+}
+
+static void populate_eos_ids(hbi_runtime_session *s, const hbi_load_session *model) {
+    s->eos_count = 0;
+    if (s->config.eos_ids && s->config.n_eos > 0) {
+        for (uint32_t i = 0; i < s->config.n_eos; i++) {
+            add_eos_id(s, s->config.eos_ids[i]);
+        }
+    }
+    if (s->config.eos_token_id != 0) {
+        add_eos_id(s, s->config.eos_token_id);
+    }
+    if (s->eos_count == 0 && model) {
+        const hbi_model_metadata *md = hbi_load_session_metadata(model);
+        if (md) {
+            const char *eos_str = hbi_model_metadata_get(md, "generation.eos_token_id");
+            if (!eos_str || eos_str[0] == '\0') {
+                eos_str = hbi_model_metadata_get(md, "eos_token_id");
+            }
+            parse_eos_csv(s, eos_str);
+            if (s->eos_count > 0 && s->config.eos_token_id == 0) {
+                s->config.eos_token_id = s->eos_list[0];
+            }
+        }
+    }
+    s->config.eos_ids = s->eos_count > 0 ? s->eos_list : NULL;
+    s->config.n_eos = s->eos_count;
 }
 
 /* ── Internal pipeline-state teardown ───────────────────────────────────
@@ -105,6 +167,7 @@ hbi_status hbi_runtime_session_create(const hbi_load_session *model,
         s->config.greedy = true;
     }
     apply_default_config(&s->config);
+    populate_eos_ids(s, model);
 
     /* Initialise the atomic cancel flag to false. */
     atomic_store_explicit(&s->cancel_flag, false, memory_order_relaxed);
@@ -117,8 +180,8 @@ hbi_status hbi_runtime_session_create(const hbi_load_session *model,
         return st; /* error already set by kv module */
     }
 
-    /* If the caller provided an adapter, run the full adapter init pipeline
-     * to populate s->descriptor and create s->model_ctx.
+    /* If the caller provided an adapter, run the full adapter init pipeline,
+     * create s->model_ctx, bind weights, and allocate reusable logits buffer.
      * This is optional: test code may pass NULL adapter. */
     if (adapter && model) {
         hbi_model_statistics stats;
@@ -135,6 +198,24 @@ hbi_status hbi_runtime_session_create(const hbi_load_session *model,
             hbi_kv_manager_destroy(s->kv_manager);
             hbi_free(allocator, s);
             return st;
+        }
+
+        if (adapter->bind_weights) {
+            st = adapter->bind_weights(s->model_ctx, model);
+            if (st != HBI_OK) {
+                hbi_runtime_session_destroy(s);
+                return st;
+            }
+        }
+
+        if (s->descriptor.vocab_size > 0) {
+            s->logits = (float *)hbi_alloc(
+                allocator, (size_t)s->descriptor.vocab_size * sizeof(float), 64, HBI_MEM_SCRATCH);
+            if (!s->logits) {
+                hbi_runtime_session_destroy(s);
+                return HBI_ERR_SET(HBI_ERR_OOM, 0, "runtime_session_create: logits alloc failed");
+            }
+            s->logits_vocab = s->descriptor.vocab_size;
         }
     }
 
@@ -193,6 +274,11 @@ void hbi_runtime_session_destroy(hbi_runtime_session *s) {
     /* Tear down per-generate pipeline state first. */
     hbi_session_pipeline_reset(s);
 
+    if (s->logits) {
+        hbi_free(s->allocator, s->logits);
+        s->logits = NULL;
+    }
+
     /* Destroy adapter model context. */
     if (s->model_ctx && s->adapter && s->adapter->destroy_context) {
         s->adapter->destroy_context(s->adapter, s->model_ctx);
@@ -233,5 +319,17 @@ hbi_status hbi_session_reset(hbi_runtime_session *s) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "session_reset: NULL session");
     }
     atomic_store_explicit(&s->cancel_flag, false, memory_order_release);
+    s->n_past = 0;
+    if (s->model_ctx && s->adapter && s->adapter->reset) {
+        return s->adapter->reset(s->model_ctx);
+    }
+    return HBI_OK;
+}
+
+hbi_status hbi_runtime_session_stats(const hbi_runtime_session *s, hbi_runtime_stats *out) {
+    if (!s || !out) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "runtime_session_stats: NULL arg");
+    }
+    *out = s->stats;
     return HBI_OK;
 }
