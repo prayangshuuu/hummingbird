@@ -779,6 +779,164 @@ static int test_safetensors_corrupt_validation(void) {
     return 0;
 }
 
+static int test_directory_and_sharded_load(void) {
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_safetensors_register() == HBI_OK, "register safetensors");
+
+    hbi_load_options o_single = {.model_path = "tests/fixtures/tiny_llama",
+                                 .format_hint = HBI_MODEL_FORMAT_UNKNOWN,
+                                 .flags = 0};
+    hbi_load_options o_sharded = {.model_path = "tests/fixtures/tiny_llama_sharded",
+                                  .format_hint = HBI_MODEL_FORMAT_UNKNOWN,
+                                  .flags = 0};
+
+    hbi_load_session *s_single = NULL;
+    hbi_load_session *s_sharded = NULL;
+    ASSERT(hbi_model_load(&o_single, hbi_allocator_system(), &s_single) == HBI_OK,
+           "load single directory");
+    ASSERT(hbi_model_load(&o_sharded, hbi_allocator_system(), &s_sharded) == HBI_OK,
+           "load sharded directory");
+
+    ASSERT(strcmp(hbi_load_session_model_dir(s_single), "tests/fixtures/tiny_llama") == 0,
+           "single model_dir");
+    ASSERT(strcmp(hbi_load_session_model_dir(s_sharded), "tests/fixtures/tiny_llama_sharded") == 0,
+           "sharded model_dir");
+
+    const hbi_model_manifest *m1 = hbi_load_session_manifest(s_single);
+    const hbi_model_manifest *m2 = hbi_load_session_manifest(s_sharded);
+    uint32_t count = hbi_model_manifest_count(m1);
+    ASSERT(count == 21u && hbi_model_manifest_count(m2) == count, "manifest counts equal");
+
+    bool saw_shard_0 = false;
+    bool saw_shard_1 = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const hbi_tensor_entry *e1 = hbi_model_manifest_entry(m1, i);
+        const hbi_tensor_entry *e2 = hbi_model_manifest_find(m2, e1->name);
+        ASSERT(e2 != NULL, "sharded has tensor");
+        ASSERT(e1->dtype == e2->dtype, "dtype matches");
+        ASSERT(hbi_shape_equal(&e1->shape, &e2->shape), "shape matches");
+        ASSERT(e1->byte_size == e2->byte_size, "byte_size matches");
+
+        if (e2->shard_index == 0)
+            saw_shard_0 = true;
+        if (e2->shard_index == 1)
+            saw_shard_1 = true;
+
+        const void *p1 = NULL;
+        const void *p2 = NULL;
+        ASSERT(hbi_load_session_tensor_data(s_single, e1, &p1) == HBI_OK, "map single");
+        ASSERT(hbi_load_session_tensor_data(s_sharded, e2, &p2) == HBI_OK, "map sharded");
+        ASSERT(memcmp(p1, p2, e1->byte_size) == 0, "mapped bytes identical across sharding");
+
+        void *rbuf = malloc(e2->byte_size);
+        ASSERT(rbuf != NULL, "alloc rbuf");
+        ASSERT(hbi_load_session_read_tensor(s_sharded, e2, rbuf, e2->byte_size) == HBI_OK,
+               "read sharded tensor");
+        ASSERT(memcmp(p2, rbuf, e2->byte_size) == 0, "read matches mapped in sharded");
+        free(rbuf);
+    }
+    ASSERT(saw_shard_0 && saw_shard_1, "tensors spread across both shards");
+
+    hbi_model_load_session_destroy(s_single);
+    hbi_model_load_session_destroy(s_sharded);
+
+    /* GGUF directory: single .gguf succeeds, multiple .gguf fails listing names. */
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_handler_register(&g_mock_handler) == HBI_OK, "register mock gguf");
+    const char *gdir = "test_tmp_gguf_dir";
+    const char *g1 = "test_tmp_gguf_dir/one.gguf";
+    const char *g2 = "test_tmp_gguf_dir/two.gguf";
+    hbi_path_remove(g1);
+    hbi_path_remove(g2);
+    hbi_path_remove(gdir);
+    ASSERT(hbi_dir_create(gdir) == HBI_OK, "mkdir gguf dir");
+    FILE *fg1 = fopen(g1, "wb");
+    ASSERT(fg1 != NULL, "create one.gguf");
+    fclose(fg1);
+
+    hbi_load_options o_gguf = {.model_path = gdir, .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
+    hbi_load_session *s_gguf = NULL;
+    ASSERT(hbi_model_load(&o_gguf, hbi_allocator_system(), &s_gguf) == HBI_OK,
+           "single gguf dir loads");
+    hbi_model_load_session_destroy(s_gguf);
+
+    FILE *fg2 = fopen(g2, "wb");
+    ASSERT(fg2 != NULL, "create two.gguf");
+    fclose(fg2);
+    s_gguf = NULL;
+    ASSERT(hbi_model_load(&o_gguf, hbi_allocator_system(), &s_gguf) != HBI_OK,
+           "multiple gguf files rejected");
+    char errbuf[256];
+    hbi_error_format(errbuf, sizeof(errbuf));
+    ASSERT(strstr(errbuf, "one.gguf") != NULL && strstr(errbuf, "two.gguf") != NULL,
+           "error lists both gguf filenames");
+
+    hbi_path_remove(g1);
+    hbi_path_remove(g2);
+    hbi_path_remove(gdir);
+    hbi_format_handler_registry_clear();
+    return 0;
+}
+
+static int test_sharded_errors(void) {
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_safetensors_register() == HBI_OK, "register safetensors");
+
+    const char *dir = "test_tmp_sharded_err";
+    const char *idx_path = "test_tmp_sharded_err/model.safetensors.index.json";
+    const char *s1_path = "test_tmp_sharded_err/s1.safetensors";
+    const char *s2_path = "test_tmp_sharded_err/s2.safetensors";
+    hbi_path_remove(idx_path);
+    hbi_path_remove(s1_path);
+    hbi_path_remove(s2_path);
+    hbi_path_remove(dir);
+    ASSERT(hbi_dir_create(dir) == HBI_OK, "mkdir err dir");
+
+    /* 1. Missing shard on disk -> HBI_ERR_NOT_FOUND naming the shard. */
+    FILE *fi = fopen(idx_path, "wb");
+    ASSERT(fi != NULL, "write index missing shard");
+    fputs("{\"weight_map\":{\"a\":\"missing_shard.safetensors\"}}", fi);
+    fclose(fi);
+
+    hbi_load_options opts = {.model_path = dir, .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
+    hbi_load_session *s = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &s) == HBI_ERR_NOT_FOUND,
+           "missing shard returns HBI_ERR_NOT_FOUND");
+    char errbuf[256];
+    hbi_error_format(errbuf, sizeof(errbuf));
+    ASSERT(strstr(errbuf, "missing_shard.safetensors") != NULL, "error names missing shard");
+
+    /* 2. Duplicate tensor appearing in two shards -> HBI_ERR_CORRUPT. */
+    const char *st_dup = "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    ASSERT(write_safetensors(s1_path, st_dup, 4) == 0, "write s1");
+    ASSERT(write_safetensors(s2_path, st_dup, 4) == 0, "write s2");
+    fi = fopen(idx_path, "wb");
+    ASSERT(fi != NULL, "write index for dup");
+    fputs("{\"weight_map\":{\"a\":\"s1.safetensors\",\"b\":\"s2.safetensors\"}}", fi);
+    fclose(fi);
+    s = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &s) == HBI_ERR_CORRUPT,
+           "duplicate tensor across shards rejected with HBI_ERR_CORRUPT");
+
+    /* 3. Index disagrees with shard header -> HBI_ERR_CORRUPT. */
+    const char *st_b = "{\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    ASSERT(write_safetensors(s2_path, st_b, 4) == 0, "write s2 with b");
+    fi = fopen(idx_path, "wb");
+    ASSERT(fi != NULL, "write index with mismatch");
+    fputs("{\"weight_map\":{\"a\":\"s2.safetensors\",\"b\":\"s1.safetensors\"}}", fi);
+    fclose(fi);
+    s = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &s) == HBI_ERR_CORRUPT,
+           "index/shard mismatch rejected with HBI_ERR_CORRUPT");
+
+    hbi_path_remove(idx_path);
+    hbi_path_remove(s1_path);
+    hbi_path_remove(s2_path);
+    hbi_path_remove(dir);
+    hbi_format_handler_registry_clear();
+    return 0;
+}
+
 int main(void) {
     hbi_error_clear();
 
@@ -799,6 +957,8 @@ int main(void) {
     failures += test_tiny_llama_fixture_load();
     failures += test_safetensors_zero_copy_mmap();
     failures += test_safetensors_corrupt_validation();
+    failures += test_directory_and_sharded_load();
+    failures += test_sharded_errors();
     failures += test_selftest();
 
     if (failures == 0) {

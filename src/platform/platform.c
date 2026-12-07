@@ -24,8 +24,10 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <direct.h>
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -893,6 +895,13 @@ hbi_status hbi_path_remove(const char *path) {
         return HBI_ERR_INVALID_ARG;
     }
 #if defined(_WIN32)
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        if (!RemoveDirectoryA(path)) {
+            return HBI_ERR_SETF(HBI_ERR_IO, hbi_os_errno(), "rmdir '%s' failed", path);
+        }
+        return HBI_OK;
+    }
     if (!DeleteFileA(path)) {
         int e = hbi_os_errno();
         hbi_status st = (e == (int)ERROR_FILE_NOT_FOUND) ? HBI_ERR_NOT_FOUND : HBI_ERR_IO;
@@ -906,6 +915,171 @@ hbi_status hbi_path_remove(const char *path) {
     }
 #endif
     return HBI_OK;
+}
+
+bool hbi_path_is_dir(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+#if defined(_WIN32)
+    DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return false;
+    }
+    return S_ISDIR(st.st_mode);
+#endif
+}
+
+hbi_status hbi_dir_create(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "dir_create: empty path");
+    }
+#if defined(_WIN32)
+    if (!CreateDirectoryA(path, NULL)) {
+        int e = hbi_os_errno();
+        if (e == (int)ERROR_ALREADY_EXISTS && hbi_path_is_dir(path)) {
+            return HBI_OK;
+        }
+        return HBI_ERR_SETF(HBI_ERR_IO, e, "dir_create '%s' failed", path);
+    }
+    return HBI_OK;
+#else
+    if (mkdir(path, 0755) != 0) {
+        int e = errno;
+        if (e == EEXIST && hbi_path_is_dir(path)) {
+            return HBI_OK;
+        }
+        return HBI_ERR_SETF(HBI_ERR_IO, e, "dir_create '%s' failed", path);
+    }
+    return HBI_OK;
+#endif
+}
+
+static int cmp_str_ptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+hbi_status hbi_dir_list(const char *dir, char ***out_names, size_t *out_count) {
+    if (dir == NULL || out_names == NULL || out_count == NULL) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "dir_list: NULL arg");
+    }
+    *out_names = NULL;
+    *out_count = 0;
+
+    size_t cap = 16;
+    size_t n = 0;
+    char **names = (char **)calloc(cap, sizeof(char *));
+    if (names == NULL) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "dir_list: OOM");
+    }
+
+#if defined(_WIN32)
+    size_t dlen = strlen(dir);
+    char *pattern = (char *)malloc(dlen + 3);
+    if (!pattern) {
+        free(names);
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "dir_list: OOM");
+    }
+    memcpy(pattern, dir, dlen);
+    pattern[dlen] = '\\';
+    pattern[dlen + 1] = '*';
+    pattern[dlen + 2] = '\0';
+
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    free(pattern);
+    if (h == INVALID_HANDLE_VALUE) {
+        int e = hbi_os_errno();
+        free(names);
+        return HBI_ERR_SETF(
+            (e == (int)ERROR_FILE_NOT_FOUND || e == (int)ERROR_PATH_NOT_FOUND) ? HBI_ERR_NOT_FOUND
+                                                                               : HBI_ERR_IO,
+            e, "dir_list: FindFirstFileA '%s' failed", dir);
+    }
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
+            continue;
+        }
+        if (n == cap) {
+            size_t new_cap = cap * 2;
+            char **tmp = (char **)realloc(names, new_cap * sizeof(char *));
+            if (!tmp) {
+                FindClose(h);
+                hbi_dir_list_free(names, n);
+                return HBI_ERR_SET(HBI_ERR_OOM, 0, "dir_list: OOM");
+            }
+            names = tmp;
+            cap = new_cap;
+        }
+        size_t len = strlen(fd.cFileName);
+        names[n] = (char *)malloc(len + 1);
+        if (!names[n]) {
+            FindClose(h);
+            hbi_dir_list_free(names, n);
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "dir_list: OOM");
+        }
+        memcpy(names[n], fd.cFileName, len + 1);
+        n++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *dp = opendir(dir);
+    if (dp == NULL) {
+        int e = errno;
+        free(names);
+        return HBI_ERR_SETF((e == ENOENT) ? HBI_ERR_NOT_FOUND : HBI_ERR_IO, e,
+                            "dir_list: opendir '%s' failed", dir);
+    }
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dp)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        if (n == cap) {
+            size_t new_cap = cap * 2;
+            char **tmp = (char **)realloc(names, new_cap * sizeof(char *));
+            if (!tmp) {
+                closedir(dp);
+                hbi_dir_list_free(names, n);
+                return HBI_ERR_SET(HBI_ERR_OOM, 0, "dir_list: OOM");
+            }
+            names = tmp;
+            cap = new_cap;
+        }
+        size_t len = strlen(ent->d_name);
+        names[n] = (char *)malloc(len + 1);
+        if (!names[n]) {
+            closedir(dp);
+            hbi_dir_list_free(names, n);
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "dir_list: OOM");
+        }
+        memcpy(names[n], ent->d_name, len + 1);
+        n++;
+    }
+    closedir(dp);
+#endif
+
+    if (n > 1) {
+        qsort(names, n, sizeof(char *), cmp_str_ptr);
+    }
+    *out_names = names;
+    *out_count = n;
+    return HBI_OK;
+}
+
+void hbi_dir_list_free(char **names, size_t count) {
+    if (!names) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        free(names[i]);
+    }
+    free(names);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════

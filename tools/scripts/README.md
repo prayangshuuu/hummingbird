@@ -11,6 +11,7 @@ Scripts in this directory generate deterministic test fixtures offline using onl
 ```sh
 python3 tools/scripts/make_tiny_model.py --out tests/fixtures/tiny_llama --dtype f32
 python3 tools/scripts/make_tiny_model.py --out tests/fixtures/tiny_llama_bf16 --dtype bf16
+python3 tools/scripts/make_tiny_model.py --out tests/fixtures/tiny_llama_sharded --shards 2
 ```
 
 ### Verify committed fixtures byte-for-byte
@@ -18,6 +19,7 @@ python3 tools/scripts/make_tiny_model.py --out tests/fixtures/tiny_llama_bf16 --
 ```sh
 python3 tools/scripts/make_tiny_model.py --out tests/fixtures/tiny_llama --check
 python3 tools/scripts/make_tiny_model.py --out tests/fixtures/tiny_llama_bf16 --dtype bf16 --check
+python3 tools/scripts/make_tiny_model.py --out tests/fixtures/tiny_llama_sharded --shards 2 --check
 ```
 
 ## Single-matmul fixture (`generate_tiny_model.py`)

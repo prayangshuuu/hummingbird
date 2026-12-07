@@ -372,6 +372,38 @@ static void test_file_map_double_map(void) {
     HBI_CHECK_EQ_INT(hbi_path_remove(path), HBI_OK);
 }
 
+static void test_dir_helpers(void) {
+    const char *dir = "hb_platform_dir_tmp";
+    const char *f1 = "hb_platform_dir_tmp/b.txt";
+    const char *f2 = "hb_platform_dir_tmp/a.txt";
+    hbi_path_remove(f1);
+    hbi_path_remove(f2);
+    hbi_path_remove(dir);
+
+    HBI_CHECK(!hbi_path_is_dir(dir));
+    HBI_CHECK_EQ_INT(hbi_dir_create(dir), HBI_OK);
+    HBI_CHECK(hbi_path_is_dir(dir));
+    HBI_CHECK_EQ_INT(hbi_dir_create(dir), HBI_OK);
+
+    hbi_file *f = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_open(&f, f1, HBI_FILE_WRITE), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_file_close(f), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_file_open(&f, f2, HBI_FILE_WRITE), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_file_close(f), HBI_OK);
+
+    char **names = NULL;
+    size_t count = 0;
+    HBI_CHECK_EQ_INT(hbi_dir_list(dir, &names, &count), HBI_OK);
+    HBI_CHECK_EQ_INT((long long)count, 2);
+    HBI_CHECK_STR_EQ(names[0], "a.txt");
+    HBI_CHECK_STR_EQ(names[1], "b.txt");
+    hbi_dir_list_free(names, count);
+
+    HBI_CHECK_EQ_INT(hbi_path_remove(f1), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_path_remove(f2), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_path_remove(dir), HBI_OK);
+}
+
 int main(void) {
     HBI_TEST_BEGIN("platform");
     HBI_RUN(test_identity);
@@ -389,5 +421,6 @@ int main(void) {
     HBI_RUN(test_file_map_missing_file);
     HBI_RUN(test_file_map_empty_file);
     HBI_RUN(test_file_map_double_map);
+    HBI_RUN(test_dir_helpers);
     return HBI_TEST_END();
 }

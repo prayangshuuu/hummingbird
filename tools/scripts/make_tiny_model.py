@@ -211,7 +211,31 @@ def forward_token(
     return linear(x_final, weights["lm_head.weight"], vocab_size, hidden_size)
 
 
-def generate_fixture_bytes(dtype: str, seed: int) -> dict[str, bytes]:
+def build_safetensors_bytes(
+    specs: list[tuple[str, list[int], bytes]], st_dtype: str, metadata: dict[str, str]
+) -> bytes:
+    header_obj: dict[str, object] = {"__metadata__": metadata}
+    data_chunks: list[bytes] = []
+    offset = 0
+    for name, shape, packed in specs:
+        end = offset + len(packed)
+        header_obj[name] = {
+            "dtype": st_dtype,
+            "shape": shape,
+            "data_offsets": [offset, end],
+        }
+        data_chunks.append(packed)
+        offset = end
+
+    header_bytes = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(header_bytes) % 8)) % 8
+    header_bytes += b" " * pad
+    return struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(data_chunks)
+
+
+def generate_fixture_bytes(dtype: str, seed: int, shards: int = 1) -> dict[str, bytes]:
+    if shards < 1:
+        raise ValueError("--shards must be >= 1")
     cfg = {
         "architectures": ["LlamaForCausalLM"],
         "attention_bias": False,
@@ -269,16 +293,17 @@ def generate_fixture_bytes(dtype: str, seed: int) -> dict[str, bytes]:
     )
 
     st_dtype = safetensors_dtype_str(dtype)
-    header_obj: dict[str, object] = {
-        "__metadata__": {
-            "format": "pt",
-            "generator": "make_tiny_model.py",
-            "seed": str(seed),
-        }
+    meta = {
+        "format": "pt",
+        "generator": "make_tiny_model.py",
+        "seed": str(seed),
     }
-    data_chunks: list[bytes] = []
+    if shards > len(tensor_specs):
+        raise ValueError(f"--shards ({shards}) exceeds tensor count ({len(tensor_specs)})")
+
+    packed_tensors: list[tuple[str, list[int], bytes]] = []
     weights_f64: dict[str, list[float]] = {}
-    offset = 0
+    total_size = 0
 
     for name, shape in tensor_specs:
         numel = 1
@@ -287,19 +312,33 @@ def generate_fixture_bytes(dtype: str, seed: int) -> dict[str, bytes]:
         raw_vals = [rng.next_weight(0.08) for _ in range(numel)]
         packed, dequant = quantize_and_pack(raw_vals, dtype)
         weights_f64[name] = dequant
-        end = offset + len(packed)
-        header_obj[name] = {
-            "dtype": st_dtype,
-            "shape": shape,
-            "data_offsets": [offset, end],
-        }
-        data_chunks.append(packed)
-        offset = end
+        packed_tensors.append((name, shape, packed))
+        total_size += len(packed)
 
-    header_bytes = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
-    pad = (8 - (len(header_bytes) % 8)) % 8
-    header_bytes += b" " * pad
-    safetensors_bytes = struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(data_chunks)
+    out_files: dict[str, bytes] = {}
+    if shards == 1:
+        out_files["model.safetensors"] = build_safetensors_bytes(packed_tensors, st_dtype, meta)
+    else:
+        n_tensors = len(packed_tensors)
+        base_chunk = n_tensors // shards
+        rem = n_tensors % shards
+        weight_map: dict[str, str] = {}
+        cursor = 0
+        for s_idx in range(shards):
+            count = base_chunk + (1 if s_idx < rem else 0)
+            chunk = packed_tensors[cursor : cursor + count]
+            cursor += count
+            shard_name = f"model-{s_idx + 1:05d}-of-{shards:05d}.safetensors"
+            out_files[shard_name] = build_safetensors_bytes(chunk, st_dtype, meta)
+            for tname, _, _ in chunk:
+                weight_map[tname] = shard_name
+        index_obj = {
+            "metadata": {"total_size": total_size},
+            "weight_map": weight_map,
+        }
+        out_files["model.safetensors.index.json"] = (
+            json.dumps(index_obj, indent=2) + "\n"
+        ).encode("utf-8")
 
     fixed_prompts = [
         [1],
@@ -346,11 +385,9 @@ def generate_fixture_bytes(dtype: str, seed: int) -> dict[str, bytes]:
     config_bytes = (json.dumps(cfg, indent=2) + "\n").encode("utf-8")
     expected_bytes = (json.dumps(expected_obj, indent=2) + "\n").encode("utf-8")
 
-    return {
-        "config.json": config_bytes,
-        "model.safetensors": safetensors_bytes,
-        "expected.json": expected_bytes,
-    }
+    out_files["config.json"] = config_bytes
+    out_files["expected.json"] = expected_bytes
+    return out_files
 
 
 def sha256_hex(data: bytes) -> str:
@@ -362,10 +399,11 @@ def main() -> int:
     parser.add_argument("--out", required=True, help="Output fixture directory.")
     parser.add_argument("--dtype", choices=["f32", "bf16", "f16"], default="f32", help="Weight dtype.")
     parser.add_argument("--seed", type=int, default=42, help="SplitMix64 PRNG seed.")
+    parser.add_argument("--shards", type=int, default=1, help="Number of safetensors shards.")
     parser.add_argument("--check", action="store_true", help="Compare generated bytes against committed files.")
     args = parser.parse_args()
 
-    files = generate_fixture_bytes(args.dtype, args.seed)
+    files = generate_fixture_bytes(args.dtype, args.seed, args.shards)
 
     if args.check:
         ok = True

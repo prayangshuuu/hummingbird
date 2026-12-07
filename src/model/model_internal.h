@@ -46,6 +46,11 @@ typedef enum hbi_load_state {
     HBI_LOAD_STATE_FAILED
 } hbi_load_state;
 
+typedef struct hbi_model_shard {
+    char *path;
+    hbi_file_map *map;
+} hbi_model_shard;
+
 struct hbi_load_session {
     hbi_allocator *allocator;
     hbi_model_manifest *manifest;
@@ -54,7 +59,9 @@ struct hbi_load_session {
     hbi_load_options options;
     hbi_model_format detected_format;
     const hbi_format_handler *handler;
-    hbi_file_map *file_map;
+    char *model_dir;
+    hbi_model_shard *shards;
+    uint32_t num_shards;
     hbi_load_state state;
 };
 

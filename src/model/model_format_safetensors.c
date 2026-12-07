@@ -342,12 +342,14 @@ static hbi_status safetensors_read_tensor_data(const char *path, const hbi_tenso
 
 static hbi_status safetensors_map_tensor(const hbi_load_session *session,
                                          const hbi_tensor_entry *entry, const void **out_ptr) {
-    if (!session || !entry || !out_ptr || !session->file_map) {
-        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "safetensors_map: NULL arg");
+    if (!session || !entry || !out_ptr || entry->shard_index >= session->num_shards ||
+        !session->shards[entry->shard_index].map) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "safetensors_map: NULL arg or invalid shard");
     }
     *out_ptr = NULL;
-    uint64_t map_size = hbi_file_map_size(session->file_map);
-    const void *base = hbi_file_map_data(session->file_map);
+    hbi_file_map *map = session->shards[entry->shard_index].map;
+    uint64_t map_size = hbi_file_map_size(map);
+    const void *base = hbi_file_map_data(map);
     if (!base || entry->file_offset > map_size ||
         entry->byte_size > map_size - entry->file_offset) {
         return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,

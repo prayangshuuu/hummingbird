@@ -155,9 +155,8 @@ hbi_status hbi_runtime_session_create(const hbi_load_session *model,
                 hbi_stream_block_desc desc;
                 memset(&desc, 0, sizeof(desc));
                 desc.tensor_id = i;
-                /* Note: file_path access requires model_internal.h, assuming it is included or
-                 * available */
-                desc.file_path = model->options.model_path;
+                const char *shard_path = hbi_load_session_shard_path(model, entry->shard_index);
+                desc.file_path = shard_path ? shard_path : model->options.model_path;
                 desc.handler = model->handler;
                 desc.entry = entry;
                 desc.dtype = entry->dtype;

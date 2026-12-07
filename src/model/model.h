@@ -233,10 +233,21 @@ const hbi_model_metadata *hbi_load_session_metadata(const hbi_load_session *sess
 const hbi_load_statistics *hbi_load_session_statistics(const hbi_load_session *session);
 hbi_model_format hbi_load_session_format(const hbi_load_session *session);
 
+/* Resolved model directory (for directory loads, the directory path; for plain
+ * file loads, the file's parent directory or "."). Never NULL on a valid session. */
+const char *hbi_load_session_model_dir(const hbi_load_session *session);
+
+/* Path to the shard file for `shard_index` (NULL if out of range). */
+const char *hbi_load_session_shard_path(const hbi_load_session *session, uint32_t shard_index);
+
 /* Return a zero-copy read-only pointer into the session's memory-mapped data
  * for tensor `e`. Returns HBI_ERR_UNSUPPORTED if the format has no mapping. */
 hbi_status hbi_load_session_tensor_data(const hbi_load_session *s, const hbi_tensor_entry *e,
                                         const void **out_ptr);
+
+/* Read tensor `e`'s bytes into `buf` by resolving its shard file path. */
+hbi_status hbi_load_session_read_tensor(const hbi_load_session *s, const hbi_tensor_entry *e,
+                                        void *buf, size_t buf_size);
 
 /* ── Module identity / self-test ─────────────────────────────────────────── */
 

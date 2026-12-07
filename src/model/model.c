@@ -5,7 +5,10 @@
  */
 #include "model/model_internal.h"
 
+#include "json/json.h"
 #include "platform/platform.h"
+
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -405,17 +408,335 @@ static hbi_status load_session_create(hbi_allocator *allocator, hbi_load_session
     return HBI_OK;
 }
 
+static char *alloc_strdup(hbi_allocator *a, const char *s) {
+    size_t len = strlen(s);
+    char *copy = (char *)hbi_alloc(a, len + 1, 0, HBI_MEM_GENERAL);
+    if (!copy) {
+        return NULL;
+    }
+    memcpy(copy, s, len + 1);
+    return copy;
+}
+
+static char *alloc_join_path(hbi_allocator *a, const char *dir, const char *name) {
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && (dir[dlen - 1] == '/' || dir[dlen - 1] == '\\')) {
+        dlen--;
+    }
+    size_t nlen = strlen(name);
+    bool need_sep = (dlen > 0 && dir[dlen - 1] != '/' && dir[dlen - 1] != '\\');
+    size_t total = dlen + (need_sep ? 1u : 0u) + nlen + 1u;
+    char *out = (char *)hbi_alloc(a, total, 0, HBI_MEM_GENERAL);
+    if (!out) {
+        return NULL;
+    }
+    memcpy(out, dir, dlen);
+    size_t pos = dlen;
+    if (need_sep) {
+        out[pos++] = '/';
+    }
+    memcpy(out + pos, name, nlen);
+    out[pos + nlen] = '\0';
+    return out;
+}
+
+static char *alloc_norm_dir(hbi_allocator *a, const char *dir) {
+    size_t len = strlen(dir);
+    while (len > 1 && (dir[len - 1] == '/' || dir[len - 1] == '\\')) {
+        len--;
+    }
+    char *out = (char *)hbi_alloc(a, len + 1, 0, HBI_MEM_GENERAL);
+    if (!out) {
+        return NULL;
+    }
+    memcpy(out, dir, len);
+    out[len] = '\0';
+    return out;
+}
+
+static char *alloc_parent_dir(hbi_allocator *a, const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *bslash = strrchr(path, '\\');
+    const char *sep = slash;
+    if (bslash && (!sep || bslash > sep)) {
+        sep = bslash;
+    }
+    if (!sep) {
+        return alloc_strdup(a, ".");
+    }
+    if (sep == path) {
+        return alloc_strdup(a, "/");
+    }
+    size_t len = (size_t)(sep - path);
+    char *out = (char *)hbi_alloc(a, len + 1, 0, HBI_MEM_GENERAL);
+    if (!out) {
+        return NULL;
+    }
+    memcpy(out, path, len);
+    out[len] = '\0';
+    return out;
+}
+
+static bool has_suffix(const char *s, const char *suffix) {
+    size_t sl = strlen(s);
+    size_t xl = strlen(suffix);
+    return sl >= xl && strcmp(s + (sl - xl), suffix) == 0;
+}
+
+static hbi_status session_add_shard(hbi_load_session *session, const char *path,
+                                    uint32_t *out_idx) {
+    uint32_t new_count = session->num_shards + 1u;
+    hbi_model_shard *new_arr = (hbi_model_shard *)hbi_realloc(
+        session->allocator, session->shards, sizeof(hbi_model_shard) * new_count, 8,
+        HBI_MEM_GENERAL);
+    if (!new_arr) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "load session: shards realloc failed");
+    }
+    session->shards = new_arr;
+    char *path_copy = alloc_strdup(session->allocator, path);
+    if (!path_copy) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "load session: shard path alloc failed");
+    }
+    session->shards[session->num_shards].path = path_copy;
+    session->shards[session->num_shards].map = NULL;
+    if (out_idx) {
+        *out_idx = session->num_shards;
+    }
+    session->num_shards = new_count;
+    return HBI_OK;
+}
+
+static hbi_status read_entire_file(hbi_allocator *a, const char *path, char **out_buf,
+                                   size_t *out_len) {
+    hbi_file *f = NULL;
+    hbi_status st = hbi_file_open(&f, path, HBI_FILE_READ);
+    if (st != HBI_OK) {
+        return st;
+    }
+    uint64_t fsz = 0;
+    st = hbi_file_size(f, &fsz);
+    if (st != HBI_OK) {
+        hbi_file_close(f);
+        return st;
+    }
+    if (fsz > (uint64_t)(64u * 1024u * 1024u) || fsz > (uint64_t)SIZE_MAX - 1u) {
+        hbi_file_close(f);
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "file '%s' too large (%" PRIu64 " bytes)", path,
+                            fsz);
+    }
+    size_t len = (size_t)fsz;
+    char *buf = (char *)hbi_alloc(a, len + 1u, 0, HBI_MEM_GENERAL);
+    if (!buf) {
+        hbi_file_close(f);
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "read_entire_file: OOM");
+    }
+    size_t got = 0;
+    if (len > 0) {
+        st = hbi_file_read(f, buf, len, &got);
+        if (st != HBI_OK || got != len) {
+            hbi_file_close(f);
+            hbi_free(a, buf);
+            return st != HBI_OK ? st : HBI_ERR_SET(HBI_ERR_IO, 0, "read_entire_file: short read");
+        }
+    }
+    hbi_file_close(f);
+    buf[len] = '\0';
+    *out_buf = buf;
+    *out_len = len;
+    return HBI_OK;
+}
+
+static hbi_status load_sharded_safetensors(hbi_load_session *session,
+                                          const hbi_format_handler *handler,
+                                          const char *index_path) {
+    hbi_allocator *a = session->allocator;
+    char *json_buf = NULL;
+    size_t json_len = 0;
+    hbi_status st = read_entire_file(a, index_path, &json_buf, &json_len);
+    if (st != HBI_OK) {
+        return st;
+    }
+
+    hbi_json_value *root = NULL;
+    st = hbi_json_parse(json_buf, json_len, a, &root);
+    hbi_free(a, json_buf);
+    if (st != HBI_OK) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "safetensors index '%s': invalid JSON", index_path);
+    }
+    if (!hbi_json_is_object(root)) {
+        hbi_json_free(root, a);
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "safetensors index: root is not an object");
+    }
+
+    const hbi_json_value *weight_map = hbi_json_object_get(root, "weight_map");
+    if (!hbi_json_is_object(weight_map) || hbi_json_object_count(weight_map) == 0) {
+        hbi_json_free(root, a);
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0,
+                           "safetensors index: missing or empty weight_map");
+    }
+
+    size_t wm_count = hbi_json_object_count(weight_map);
+    const char **wm_tensors = (const char **)hbi_alloc(a, sizeof(char *) * wm_count, 8,
+                                                       HBI_MEM_GENERAL);
+    const char **wm_shards = (const char **)hbi_alloc(a, sizeof(char *) * wm_count, 8,
+                                                      HBI_MEM_GENERAL);
+    const char **distinct_shards = (const char **)hbi_alloc(a, sizeof(char *) * wm_count, 8,
+                                                            HBI_MEM_GENERAL);
+    bool *wm_seen = (bool *)hbi_alloc(a, sizeof(bool) * wm_count, 0, HBI_MEM_GENERAL);
+    if (!wm_tensors || !wm_shards || !distinct_shards || !wm_seen) {
+        hbi_free(a, wm_tensors);
+        hbi_free(a, wm_shards);
+        hbi_free(a, distinct_shards);
+        hbi_free(a, wm_seen);
+        hbi_json_free(root, a);
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "safetensors index: OOM");
+    }
+    memset(wm_seen, 0, sizeof(bool) * wm_count);
+
+    uint32_t num_distinct = 0;
+    for (size_t i = 0; i < wm_count; ++i) {
+        const char *tname = NULL;
+        const hbi_json_value *sval = NULL;
+        if (!hbi_json_object_member_at(weight_map, i, &tname, &sval) || !tname || !tname[0] ||
+            !hbi_json_is_string(sval)) {
+            st = HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "safetensors index: malformed weight_map entry");
+            goto cleanup_index;
+        }
+        const char *sname = hbi_json_as_string(sval);
+        if (!sname || !sname[0] || strstr(sname, "..") != NULL) {
+            st = HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "safetensors index: invalid shard name for '%s'",
+                              tname);
+            goto cleanup_index;
+        }
+        for (size_t p = 0; p < i; ++p) {
+            if (strcmp(wm_tensors[p], tname) == 0) {
+                st = HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
+                                  "safetensors index: duplicate tensor '%s' in weight_map", tname);
+                goto cleanup_index;
+            }
+        }
+        wm_tensors[i] = tname;
+        wm_shards[i] = sname;
+
+        bool found = false;
+        for (uint32_t s = 0; s < num_distinct; ++s) {
+            if (strcmp(distinct_shards[s], sname) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            distinct_shards[num_distinct++] = sname;
+        }
+    }
+
+    for (uint32_t s = 0; s < num_distinct; ++s) {
+        char *spath = alloc_join_path(a, session->model_dir, distinct_shards[s]);
+        if (!spath) {
+            st = HBI_ERR_SET(HBI_ERR_OOM, 0, "safetensors index: OOM");
+            goto cleanup_index;
+        }
+        if (!hbi_path_exists(spath) || hbi_path_is_dir(spath)) {
+            st = HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0, "safetensors index: missing shard '%s'",
+                              distinct_shards[s]);
+            hbi_free(a, spath);
+            goto cleanup_index;
+        }
+        st = session_add_shard(session, spath, NULL);
+        hbi_free(a, spath);
+        if (st != HBI_OK) {
+            goto cleanup_index;
+        }
+    }
+
+    for (uint32_t s = 0; s < session->num_shards; ++s) {
+        hbi_model_manifest *shard_manifest = NULL;
+        st = hbi_model_manifest_create(a, &shard_manifest);
+        if (st != HBI_OK) {
+            goto cleanup_index;
+        }
+        st = handler->parse_metadata(session->shards[s].path, a, shard_manifest,
+                                     session->metadata);
+        if (st != HBI_OK) {
+            hbi_model_manifest_destroy(shard_manifest);
+            goto cleanup_index;
+        }
+        uint32_t scount = hbi_model_manifest_count(shard_manifest);
+        for (uint32_t j = 0; j < scount; ++j) {
+            hbi_tensor_entry entry = *hbi_model_manifest_entry(shard_manifest, j);
+            if (hbi_model_manifest_find(session->manifest, entry.name) != NULL) {
+                hbi_model_manifest_destroy(shard_manifest);
+                st = HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
+                                  "safetensors: duplicate tensor '%s' across shards", entry.name);
+                goto cleanup_index;
+            }
+
+            size_t wm_idx = wm_count;
+            for (size_t k = 0; k < wm_count; ++k) {
+                if (strcmp(wm_tensors[k], entry.name) == 0) {
+                    wm_idx = k;
+                    break;
+                }
+            }
+            if (wm_idx == wm_count || strcmp(wm_shards[wm_idx], distinct_shards[s]) != 0) {
+                hbi_model_manifest_destroy(shard_manifest);
+                st = HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
+                                  "safetensors index: tensor '%s' disagrees with shard '%s'",
+                                  entry.name, distinct_shards[s]);
+                goto cleanup_index;
+            }
+            wm_seen[wm_idx] = true;
+            entry.shard_index = s;
+            st = hbi_model_manifest_add(session->manifest, &entry);
+            if (st != HBI_OK) {
+                hbi_model_manifest_destroy(shard_manifest);
+                goto cleanup_index;
+            }
+        }
+        hbi_model_manifest_destroy(shard_manifest);
+    }
+
+    for (size_t i = 0; i < wm_count; ++i) {
+        if (!wm_seen[i]) {
+            st = HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
+                              "safetensors index: tensor '%s' listed for '%s' missing from shard",
+                              wm_tensors[i], wm_shards[i]);
+            goto cleanup_index;
+        }
+    }
+
+    st = HBI_OK;
+
+cleanup_index:
+    hbi_free(a, wm_tensors);
+    hbi_free(a, wm_shards);
+    hbi_free(a, distinct_shards);
+    hbi_free(a, wm_seen);
+    hbi_json_free(root, a);
+    return st;
+}
+
 void hbi_model_load_session_destroy(hbi_load_session *session) {
     if (!session) {
         return;
     }
-    if (session->file_map) {
-        hbi_file_map_close(session->file_map);
-        session->file_map = NULL;
+    hbi_allocator *a = session->allocator;
+    if (session->shards) {
+        for (uint32_t i = 0; i < session->num_shards; ++i) {
+            if (session->shards[i].map) {
+                hbi_file_map_close(session->shards[i].map);
+            }
+            if (session->shards[i].path) {
+                hbi_free(a, session->shards[i].path);
+            }
+        }
+        hbi_free(a, session->shards);
+    }
+    if (session->model_dir) {
+        hbi_free(a, session->model_dir);
     }
     hbi_model_manifest_destroy(session->manifest);
     hbi_model_metadata_destroy(session->metadata);
-    hbi_allocator *a = session->allocator;
     hbi_free(a, session);
 }
 
@@ -435,17 +756,41 @@ hbi_model_format hbi_load_session_format(const hbi_load_session *session) {
     return session ? session->detected_format : HBI_MODEL_FORMAT_UNKNOWN;
 }
 
+const char *hbi_load_session_model_dir(const hbi_load_session *session) {
+    return session ? session->model_dir : NULL;
+}
+
+const char *hbi_load_session_shard_path(const hbi_load_session *session, uint32_t shard_index) {
+    if (!session || shard_index >= session->num_shards) {
+        return NULL;
+    }
+    return session->shards[shard_index].path;
+}
+
 hbi_status hbi_load_session_tensor_data(const hbi_load_session *s, const hbi_tensor_entry *e,
                                         const void **out_ptr) {
     if (!s || !e || !out_ptr) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "load_session_tensor_data: NULL arg");
     }
     *out_ptr = NULL;
-    if (!s->handler || !s->handler->map_tensor || !s->file_map) {
+    if (!s->handler || !s->handler->map_tensor || e->shard_index >= s->num_shards ||
+        !s->shards[e->shard_index].map) {
         return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
                            "load_session_tensor_data: format has no zero-copy mapping");
     }
     return s->handler->map_tensor(s, e, out_ptr);
+}
+
+hbi_status hbi_load_session_read_tensor(const hbi_load_session *s, const hbi_tensor_entry *e,
+                                        void *buf, size_t buf_size) {
+    if (!s || !e || !buf) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "load_session_read_tensor: NULL arg");
+    }
+    if (!s->handler || !s->handler->read_tensor_data || e->shard_index >= s->num_shards ||
+        !s->shards[e->shard_index].path) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "load_session_read_tensor: missing shard or handler");
+    }
+    return s->handler->read_tensor_data(s->shards[e->shard_index].path, e, buf, buf_size);
 }
 
 /* ── Load pipeline ───────────────────────────────────────────────────────── */
@@ -471,33 +816,211 @@ hbi_status hbi_model_load(const hbi_load_options *options, hbi_allocator *alloca
     }
     session->options = *options;
 
-    /* 2. Detect format. */
-    hbi_model_format fmt = options->format_hint;
-    if (fmt == HBI_MODEL_FORMAT_UNKNOWN) {
-        fmt = hbi_format_handler_detect(options->model_path);
-    }
-    if (fmt == HBI_MODEL_FORMAT_UNKNOWN) {
-        session->state = HBI_LOAD_STATE_FAILED;
-        hbi_model_load_session_destroy(session);
-        return HBI_ERR_SETF(HBI_ERR_UNSUPPORTED, 0, "model load: could not detect format for '%s'",
-                            options->model_path);
-    }
-    session->detected_format = fmt;
-
-    /* 3. Find handler. */
-    const hbi_format_handler *handler = hbi_format_handler_find(fmt);
-    if (!handler) {
-        session->state = HBI_LOAD_STATE_FAILED;
-        hbi_model_load_session_destroy(session);
-        return HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0, "model load: no handler for format '%s'",
-                            hbi_model_format_str(fmt));
-    }
-    session->handler = handler;
-
-    /* 4. Parse metadata. */
+    /* 2. Resolve directory vs file layout, detect format, and parse metadata. */
     uint64_t t_parse_start = hbi_time_monotonic_ns();
-    st = handler->parse_metadata(options->model_path, allocator, session->manifest,
-                                 session->metadata);
+    if (hbi_path_is_dir(options->model_path)) {
+        session->model_dir = alloc_norm_dir(allocator, options->model_path);
+        if (!session->model_dir) {
+            session->state = HBI_LOAD_STATE_FAILED;
+            hbi_model_load_session_destroy(session);
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "model load: OOM");
+        }
+
+        char *index_path = alloc_join_path(allocator, session->model_dir,
+                                           "model.safetensors.index.json");
+        char *single_st_path = alloc_join_path(allocator, session->model_dir, "model.safetensors");
+        if (!index_path || !single_st_path) {
+            hbi_free(allocator, index_path);
+            hbi_free(allocator, single_st_path);
+            session->state = HBI_LOAD_STATE_FAILED;
+            hbi_model_load_session_destroy(session);
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "model load: OOM");
+        }
+
+        if (hbi_path_exists(index_path) && !hbi_path_is_dir(index_path)) {
+            hbi_free(allocator, single_st_path);
+            if (options->format_hint != HBI_MODEL_FORMAT_UNKNOWN &&
+                options->format_hint != HBI_MODEL_FORMAT_SAFETENSORS) {
+                hbi_free(allocator, index_path);
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0,
+                                   "model load: format_hint conflicts with safetensors index");
+            }
+            session->detected_format = HBI_MODEL_FORMAT_SAFETENSORS;
+            session->handler = hbi_format_handler_find(HBI_MODEL_FORMAT_SAFETENSORS);
+            if (!session->handler) {
+                hbi_free(allocator, index_path);
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                return HBI_ERR_SET(HBI_ERR_NOT_FOUND, 0,
+                                   "model load: no handler for format 'safetensors'");
+            }
+            st = load_sharded_safetensors(session, session->handler, index_path);
+            hbi_free(allocator, index_path);
+        } else if (hbi_path_exists(single_st_path) && !hbi_path_is_dir(single_st_path)) {
+            hbi_free(allocator, index_path);
+            if (options->format_hint != HBI_MODEL_FORMAT_UNKNOWN &&
+                options->format_hint != HBI_MODEL_FORMAT_SAFETENSORS) {
+                hbi_free(allocator, single_st_path);
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0,
+                                   "model load: format_hint conflicts with model.safetensors");
+            }
+            session->detected_format = HBI_MODEL_FORMAT_SAFETENSORS;
+            session->handler = hbi_format_handler_find(HBI_MODEL_FORMAT_SAFETENSORS);
+            if (!session->handler) {
+                hbi_free(allocator, single_st_path);
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                return HBI_ERR_SET(HBI_ERR_NOT_FOUND, 0,
+                                   "model load: no handler for format 'safetensors'");
+            }
+            st = session_add_shard(session, single_st_path, NULL);
+            if (st == HBI_OK) {
+                st = session->handler->parse_metadata(single_st_path, allocator, session->manifest,
+                                                      session->metadata);
+            }
+            hbi_free(allocator, single_st_path);
+        } else {
+            hbi_free(allocator, index_path);
+            hbi_free(allocator, single_st_path);
+            char **entries = NULL;
+            size_t entry_count = 0;
+            st = hbi_dir_list(session->model_dir, &entries, &entry_count);
+            if (st != HBI_OK) {
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                return st;
+            }
+            const char *gguf_match = NULL;
+            size_t gguf_count = 0;
+            char multi_list[512];
+            size_t multi_pos = 0;
+            multi_list[0] = '\0';
+            for (size_t i = 0; i < entry_count; ++i) {
+                if (!has_suffix(entries[i], ".gguf")) {
+                    continue;
+                }
+                char *cand = alloc_join_path(allocator, session->model_dir, entries[i]);
+                if (!cand) {
+                    hbi_dir_list_free(entries, entry_count);
+                    session->state = HBI_LOAD_STATE_FAILED;
+                    hbi_model_load_session_destroy(session);
+                    return HBI_ERR_SET(HBI_ERR_OOM, 0, "model load: OOM");
+                }
+                bool is_dir = hbi_path_is_dir(cand);
+                hbi_free(allocator, cand);
+                if (is_dir) {
+                    continue;
+                }
+                gguf_match = entries[i];
+                gguf_count++;
+                if (multi_pos + strlen(entries[i]) + 3 < sizeof(multi_list)) {
+                    if (multi_pos > 0) {
+                        multi_list[multi_pos++] = ',';
+                        multi_list[multi_pos++] = ' ';
+                    }
+                    size_t elen = strlen(entries[i]);
+                    memcpy(multi_list + multi_pos, entries[i], elen);
+                    multi_pos += elen;
+                    multi_list[multi_pos] = '\0';
+                }
+            }
+            if (gguf_count > 1) {
+                char *dir_copy = alloc_strdup(allocator, session->model_dir);
+                hbi_dir_list_free(entries, entry_count);
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                hbi_status err = HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
+                                              "model load: multiple GGUF files in '%s': %s",
+                                              dir_copy ? dir_copy : "", multi_list);
+                if (dir_copy) {
+                    hbi_free(allocator, dir_copy);
+                }
+                return err;
+            }
+            if (gguf_count == 0) {
+                char *dir_copy = alloc_strdup(allocator, session->model_dir);
+                hbi_dir_list_free(entries, entry_count);
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                hbi_status err = HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0,
+                                              "model load: no model weights found in '%s'",
+                                              dir_copy ? dir_copy : "");
+                if (dir_copy) {
+                    hbi_free(allocator, dir_copy);
+                }
+                return err;
+            }
+            char *gguf_path = alloc_join_path(allocator, session->model_dir, gguf_match);
+            hbi_dir_list_free(entries, entry_count);
+            if (!gguf_path) {
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                return HBI_ERR_SET(HBI_ERR_OOM, 0, "model load: OOM");
+            }
+            if (options->format_hint != HBI_MODEL_FORMAT_UNKNOWN &&
+                options->format_hint != HBI_MODEL_FORMAT_GGUF) {
+                hbi_free(allocator, gguf_path);
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0,
+                                   "model load: format_hint conflicts with .gguf file");
+            }
+            session->detected_format = HBI_MODEL_FORMAT_GGUF;
+            session->handler = hbi_format_handler_find(HBI_MODEL_FORMAT_GGUF);
+            if (!session->handler) {
+                hbi_free(allocator, gguf_path);
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                return HBI_ERR_SET(HBI_ERR_NOT_FOUND, 0,
+                                   "model load: no handler for format 'gguf'");
+            }
+            st = session_add_shard(session, gguf_path, NULL);
+            if (st == HBI_OK) {
+                st = session->handler->parse_metadata(gguf_path, allocator, session->manifest,
+                                                      session->metadata);
+            }
+            hbi_free(allocator, gguf_path);
+        }
+    } else {
+        session->model_dir = alloc_parent_dir(allocator, options->model_path);
+        if (!session->model_dir) {
+            session->state = HBI_LOAD_STATE_FAILED;
+            hbi_model_load_session_destroy(session);
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "model load: OOM");
+        }
+
+        hbi_model_format fmt = options->format_hint;
+        if (fmt == HBI_MODEL_FORMAT_UNKNOWN) {
+            fmt = hbi_format_handler_detect(options->model_path);
+        }
+        if (fmt == HBI_MODEL_FORMAT_UNKNOWN) {
+            session->state = HBI_LOAD_STATE_FAILED;
+            hbi_model_load_session_destroy(session);
+            return HBI_ERR_SETF(HBI_ERR_UNSUPPORTED, 0,
+                                "model load: could not detect format for '%s'",
+                                options->model_path);
+        }
+        session->detected_format = fmt;
+
+        const hbi_format_handler *handler = hbi_format_handler_find(fmt);
+        if (!handler) {
+            session->state = HBI_LOAD_STATE_FAILED;
+            hbi_model_load_session_destroy(session);
+            return HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0, "model load: no handler for format '%s'",
+                                hbi_model_format_str(fmt));
+        }
+        session->handler = handler;
+
+        st = session_add_shard(session, options->model_path, NULL);
+        if (st == HBI_OK) {
+            st = handler->parse_metadata(options->model_path, allocator, session->manifest,
+                                         session->metadata);
+        }
+    }
     session->stats.metadata_parse_time_ns = hbi_time_monotonic_ns() - t_parse_start;
 
     if (st != HBI_OK) {
@@ -524,13 +1047,15 @@ hbi_status hbi_model_load(const hbi_load_options *options, hbi_allocator *alloca
     }
     session->state = HBI_LOAD_STATE_VALIDATED;
 
-    /* 6. Map data file when the format supports zero-copy access. */
-    if (handler->map_tensor) {
-        st = hbi_file_map_open(&session->file_map, options->model_path);
-        if (st != HBI_OK) {
-            session->state = HBI_LOAD_STATE_FAILED;
-            hbi_model_load_session_destroy(session);
-            return st;
+    /* 6. Map data file(s) when the format supports zero-copy access. */
+    if (session->handler->map_tensor) {
+        for (uint32_t i = 0; i < session->num_shards; ++i) {
+            st = hbi_file_map_open(&session->shards[i].map, session->shards[i].path);
+            if (st != HBI_OK) {
+                session->state = HBI_LOAD_STATE_FAILED;
+                hbi_model_load_session_destroy(session);
+                return st;
+            }
         }
     }
 

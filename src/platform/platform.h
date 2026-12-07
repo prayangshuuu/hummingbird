@@ -171,7 +171,11 @@ hbi_status hbi_file_size(hbi_file *f, uint64_t *out_size);
 
 /* Path helpers (no handle needed). */
 bool hbi_path_exists(const char *path);
+bool hbi_path_is_dir(const char *path);
 hbi_status hbi_path_remove(const char *path); /* HBI_ERR_NOT_FOUND if absent */
+hbi_status hbi_dir_create(const char *path); /* creates dir; HBI_OK if already a dir */
+hbi_status hbi_dir_list(const char *dir, char ***out_names, size_t *out_count);
+void hbi_dir_list_free(char **names, size_t count);
 
 /* ── Read-only memory-mapped files ─────────────────────────────────────────
  * Maps an entire file read-only into the process address space. Empty (0-byte)
