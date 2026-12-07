@@ -13,3 +13,12 @@ add_test(NAME e2e_single_matmul
          COMMAND test_e2e_single_matmul
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 set_tests_properties(e2e_single_matmul PROPERTIES LABELS e2e)
+
+add_executable(test_tiny_llama_forward test_tiny_llama_forward.c)
+target_link_libraries(test_tiny_llama_forward PRIVATE hb_adapter)
+hb_apply_common(test_tiny_llama_forward)
+
+add_test(NAME e2e_tiny_llama_forward
+         COMMAND test_tiny_llama_forward
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(e2e_tiny_llama_forward PROPERTIES LABELS e2e)

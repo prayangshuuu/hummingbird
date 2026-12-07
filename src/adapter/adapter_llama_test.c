@@ -461,6 +461,79 @@ static void test_bind_weights_errors_and_tied_embeddings(void) {
     hbi_format_handler_registry_clear();
 }
 
+static void test_per_layer_kv_isolation_and_bounds(void) {
+    hbi_load_session *session = NULL;
+    const hbi_model_adapter *adapter = NULL;
+    hbi_model_context *ctx = NULL;
+    init_and_bind_dir("tests/fixtures/tiny_llama", &session, &adapter, &ctx);
+
+    const hbi_model_descriptor *desc = &ctx->descriptor;
+    uint32_t H = desc->hidden_size;
+    uint32_t KH = desc->num_kv_heads;
+    uint32_t HD = desc->head_dim;
+    uint32_t kv_dim = KH * HD;
+
+    float *logits = calloc(desc->vocab_size, sizeof(float));
+    HBI_CHECK(logits != NULL);
+
+    /* Bounds check: start_pos + n_tokens > max_seq must fail without reading OOB. */
+    uint32_t tok0 = 1;
+    HBI_CHECK_EQ_INT(adapter->forward(ctx, &tok0, 1, desc->max_seq_length, logits),
+                     HBI_ERR_INVALID_ARG);
+    HBI_CHECK_EQ_INT(adapter->forward(ctx, &tok0, 2, desc->max_seq_length - 1u, logits),
+                     HBI_ERR_INVALID_ARG);
+
+    /* Forward token 1 at pos 0 across all 2 layers. */
+    HBI_CHECK_EQ_INT(adapter->forward(ctx, &tok0, 1, 0, logits), HBI_OK);
+
+    const float *l0_k = hbi_adapter_llama_layer_kv_k(ctx, 0);
+    const float *l0_v = hbi_adapter_llama_layer_kv_v(ctx, 0);
+    const float *l1_k = hbi_adapter_llama_layer_kv_k(ctx, 1);
+    const float *l1_v = hbi_adapter_llama_layer_kv_v(ctx, 1);
+    HBI_CHECK(l0_k != NULL && l0_v != NULL && l1_k != NULL && l1_v != NULL);
+    HBI_CHECK(l0_k != l1_k);
+    HBI_CHECK(l0_v != l1_v);
+
+    /* Compute expected layer-0 V[pos=0] independently from input_norm(embed[tok0]) @ v_proj.
+     * Since V has no RoPE, this proves layer 1's write did not overwrite layer 0's KV cache. */
+    const float *emb =
+        (const float *)hbi_tensor_cdata(hbi_adapter_llama_get_weight(ctx, "model.embed_tokens.weight"));
+    const float *in_norm0 = (const float *)hbi_tensor_cdata(
+        hbi_adapter_llama_get_weight(ctx, "model.layers.0.input_layernorm.weight"));
+    const float *v_proj0 = (const float *)hbi_tensor_cdata(
+        hbi_adapter_llama_get_weight(ctx, "model.layers.0.self_attn.v_proj.weight"));
+
+    const float *x = emb + (size_t)tok0 * H;
+    double ss = 0.0;
+    for (uint32_t i = 0; i < H; i++) {
+        ss += (double)x[i] * (double)x[i];
+    }
+    float inv_rms = 1.0f / (float)sqrt(ss / (double)H + (double)desc->rms_norm_eps);
+    float norm_x[64];
+    for (uint32_t i = 0; i < H; i++) {
+        norm_x[i] = x[i] * inv_rms * in_norm0[i];
+    }
+    int k_differs = 0;
+    for (uint32_t m = 0; m < kv_dim; m++) {
+        float acc = 0.0f;
+        const float *row = v_proj0 + (size_t)m * H;
+        for (uint32_t i = 0; i < H; i++) {
+            acc += norm_x[i] * row[i];
+        }
+        HBI_CHECK(fabsf(l0_v[m] - acc) < 1e-6f);
+        if (fabsf(l0_k[m] - l1_k[m]) > 1e-6f) {
+            k_differs = 1;
+        }
+    }
+    HBI_CHECK(k_differs != 0);
+
+    free(logits);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+    hbi_adapter_registry_clear();
+    hbi_format_handler_registry_clear();
+}
+
 int main(void) {
     HBI_TEST_BEGIN("adapter_llama");
     HBI_CHECK_EQ_INT(hb_backend_cpu_register(), HBI_OK);
@@ -469,5 +542,6 @@ int main(void) {
     HBI_RUN(test_bind_weights_tiny_llama_f32);
     HBI_RUN(test_bind_weights_tiny_llama_bf16);
     HBI_RUN(test_bind_weights_errors_and_tied_embeddings);
+    HBI_RUN(test_per_layer_kv_isolation_and_bounds);
     return HBI_TEST_END();
 }

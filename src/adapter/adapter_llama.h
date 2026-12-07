@@ -30,6 +30,10 @@ hbi_status hbi_adapter_llama_bind_weight_raw(hbi_model_context *fctx, const char
 /* Inspect a bound weight tensor by HF tensor name (NULL if unbound/not found). */
 const hbi_tensor *hbi_adapter_llama_get_weight(const hbi_model_context *fctx, const char *name);
 
+/* Inspect per-layer KV cache K/V buffers (layout [max_seq, kv_heads, head_dim]) for tests. */
+const float *hbi_adapter_llama_layer_kv_k(const hbi_model_context *fctx, uint32_t layer);
+const float *hbi_adapter_llama_layer_kv_v(const hbi_model_context *fctx, uint32_t layer);
+
 #ifdef __cplusplus
 }
 #endif

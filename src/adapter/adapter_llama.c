@@ -60,6 +60,7 @@ typedef struct llama_context {
     uint32_t head_dim;
     uint32_t intermediate_size;
     uint32_t vocab_size;
+    uint32_t max_seq;
     float rms_norm_eps;
     float rope_theta;
     bool tie_word_embeddings;
@@ -72,6 +73,7 @@ typedef struct llama_context {
     float *attn_k;
     float *attn_v;
     float *attn_out;
+    float *attn_scores;
     float *logits;
 
     hbi_kv_manager *kv_manager;
@@ -104,14 +106,16 @@ static inline float ref_silu(float x) {
 }
 
 static void ref_rope_head(float *x, uint32_t head_dim, uint32_t pos, float theta) {
-    for (uint32_t i = 0; i < head_dim / 2; i++) {
-        float freq = (float)pos / powf(theta, (float)(2 * i) / (float)head_dim);
-        float cos_f = cosf(freq);
-        float sin_f = sinf(freq);
+    uint32_t half = head_dim / 2u;
+    for (uint32_t i = 0; i < half; i++) {
+        double inv_freq = 1.0 / pow((double)theta, (double)(2u * i) / (double)head_dim);
+        double angle = (double)pos * inv_freq;
+        float cos_f = (float)cos(angle);
+        float sin_f = (float)sin(angle);
         float x0 = x[i];
-        float x1 = x[i + head_dim / 2];
+        float x1 = x[i + half];
         x[i] = x0 * cos_f - x1 * sin_f;
-        x[i + head_dim / 2] = x0 * sin_f + x1 * cos_f;
+        x[i + half] = x1 * cos_f + x0 * sin_f;
     }
 }
 
@@ -182,6 +186,10 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
         return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0, "llama forward: token_id %u >= vocab_size %u",
                             token_id, ctx->vocab_size);
     }
+    if (pos >= ctx->max_seq) {
+        return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0, "llama forward: pos %u >= max_seq %u", pos,
+                            ctx->max_seq);
+    }
 
     uint32_t H = ctx->hidden_size;
     uint32_t QH = ctx->num_q_heads;
@@ -203,25 +211,14 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
         return st;
     }
 
-    hbi_tensor k_view;
-    hbi_tensor v_view;
-    const void *k_ro = hbi_tensor_cdata(&page->k_tensor);
-    const void *v_ro = hbi_tensor_cdata(&page->v_tensor);
-    void *k_mut = (void *)(uintptr_t)k_ro;
-    void *v_mut = (void *)(uintptr_t)v_ro;
-    hbi_tensor_wrap(&k_view, page->k_tensor.dtype, &page->k_tensor.shape, k_mut,
-                    hbi_tensor_nbytes(&page->k_tensor));
-    hbi_tensor_wrap(&v_view, page->v_tensor.dtype, &page->v_tensor.shape, v_mut,
-                    hbi_tensor_nbytes(&page->v_tensor));
-    float *k_cache = (float *)hbi_tensor_data_mut(&k_view);
-    float *v_cache = (float *)hbi_tensor_data_mut(&v_view);
+    float *k_base = (float *)(uintptr_t)hbi_tensor_cdata(&page->k_tensor);
+    float *v_base = (float *)(uintptr_t)hbi_tensor_cdata(&page->v_tensor);
+    if (!k_base || !v_base) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama forward: KV cache backing buffer missing");
+    }
 
     uint32_t kv_len = pos + 1u;
-    float *scores =
-        (float *)hbi_alloc(ctx->allocator, (size_t)kv_len * sizeof(float), 16, HBI_MEM_SCRATCH);
-    if (!scores) {
-        return HBI_ERR_SET(HBI_ERR_OOM, 0, "llama forward: scores alloc");
-    }
+    size_t kv_layer_stride = (size_t)ctx->max_seq * KH * HD;
 
     for (uint32_t layer = 0; layer < ctx->num_layers; layer++) {
         const llama_layer_weights *lw = &ctx->layers[layer];
@@ -237,7 +234,6 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
 
         if (!in_norm_w || !post_norm_w || !q_w || !k_w || !v_w || !o_w || !gate_w || !up_w ||
             !down_w) {
-            hbi_free(ctx->allocator, scores);
             return HBI_ERR_SETF(HBI_ERR_STATE, 0, "llama forward: layer %u has unbound weights",
                                 layer);
         }
@@ -254,11 +250,14 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
             ref_rope_head(ctx->attn_k + (size_t)h * HD, HD, pos, theta);
         }
 
+        float *k_cache = k_base + (size_t)layer * kv_layer_stride;
+        float *v_cache = v_base + (size_t)layer * kv_layer_stride;
         size_t kv_pos_offset = (size_t)pos * KH * HD;
         memcpy(k_cache + kv_pos_offset, ctx->attn_k, (size_t)KH * HD * sizeof(float));
         memcpy(v_cache + kv_pos_offset, ctx->attn_v, (size_t)KH * HD * sizeof(float));
 
-        ref_attention(ctx->attn_q, k_cache, v_cache, ctx->attn_out, QH, KH, HD, kv_len, scores);
+        ref_attention(ctx->attn_q, k_cache, v_cache, ctx->attn_out, QH, KH, HD, kv_len,
+                      ctx->attn_scores);
         ref_linear(ctx->attn_out, o_w, ctx->scratch_b, H, QH * HD);
 
         for (uint32_t i = 0; i < H; i++) {
@@ -277,8 +276,6 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
             ctx->scratch_a[i] += ctx->scratch_b[i];
         }
     }
-
-    hbi_free(ctx->allocator, scores);
 
     const float *final_norm_w = (const float *)hbi_tensor_cdata(&ctx->final_norm);
     if (!final_norm_w) {
@@ -681,6 +678,8 @@ static hbi_status llama_create_context(const hbi_model_adapter *self,
     uint32_t HD = ctx->head_dim;
     uint32_t IS = ctx->intermediate_size;
     uint32_t V = ctx->vocab_size;
+    uint32_t max_seq = desc->max_seq_length;
+    ctx->max_seq = max_seq;
 
 #define ALLOC_SCRATCH(field, nelems)                                                               \
     ctx->field =                                                                                   \
@@ -697,6 +696,7 @@ static hbi_status llama_create_context(const hbi_model_adapter *self,
     ALLOC_SCRATCH(attn_k, KH * HD);
     ALLOC_SCRATCH(attn_v, KH * HD);
     ALLOC_SCRATCH(attn_out, QH * HD);
+    ALLOC_SCRATCH(attn_scores, max_seq);
     ALLOC_SCRATCH(logits, V);
 #undef ALLOC_SCRATCH
 
@@ -712,8 +712,10 @@ static hbi_status llama_create_context(const hbi_model_adapter *self,
         goto cleanup;
     }
 
-    uint32_t max_seq = desc->max_seq_length;
-    hbi_shape kv_shape = {.rank = 3, .dims = {(int64_t)max_seq, (int64_t)KH, (int64_t)HD}};
+    /* Per-layer KV layout: [num_layers, max_seq, kv_heads, head_dim]. */
+    hbi_shape kv_shape = {.rank = 4,
+                          .dims = {(int64_t)desc->num_layers, (int64_t)max_seq, (int64_t)KH,
+                                   (int64_t)HD}};
     st = hbi_kv_context_create(ctx->kv_manager, max_seq, HBI_DTYPE_FP32, &kv_shape, &kv_shape,
                                &ctx->kv_handle);
     if (st != HBI_OK) {
@@ -722,7 +724,8 @@ static hbi_status llama_create_context(const hbi_model_adapter *self,
 
     ctx->stats.adapter_memory_bytes =
         sizeof(llama_context) +
-        (size_t)(H + H + IS + IS + QH * HD + KH * HD + KH * HD + QH * HD + V) * sizeof(float) +
+        (size_t)(H + H + IS + IS + QH * HD + KH * HD + KH * HD + QH * HD + max_seq + V) *
+            sizeof(float) +
         (size_t)desc->num_layers * sizeof(llama_layer_weights);
     ctx->initialized = true;
     fctx->private_data = ctx;
@@ -744,6 +747,7 @@ cleanup:
     hbi_free(allocator, ctx->attn_k);
     hbi_free(allocator, ctx->attn_v);
     hbi_free(allocator, ctx->attn_out);
+    hbi_free(allocator, ctx->attn_scores);
     hbi_free(allocator, ctx->logits);
     hbi_free(allocator, ctx->layers);
     if (ctx->kv_handle && ctx->kv_manager) {
@@ -807,6 +811,7 @@ static void llama_destroy_context(const hbi_model_adapter *self, hbi_model_conte
         hbi_free(a, ctx->attn_k);
         hbi_free(a, ctx->attn_v);
         hbi_free(a, ctx->attn_out);
+        hbi_free(a, ctx->attn_scores);
         hbi_free(a, ctx->logits);
         hbi_free(a, ctx->layers);
         if (ctx->kv_handle && ctx->kv_manager) {
@@ -1101,6 +1106,11 @@ static hbi_status llama_forward(hbi_model_context *fctx, const uint32_t *tokens,
     if (!ctx || !ctx->initialized) {
         return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama forward: uninitialized context");
     }
+    if (n_tokens > ctx->max_seq || start_pos > ctx->max_seq - n_tokens) {
+        return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
+                            "llama forward: start_pos=%u + n_tokens=%u exceeds max_seq=%u",
+                            start_pos, n_tokens, ctx->max_seq);
+    }
     for (uint32_t i = 0; i < n_tokens; i++) {
         hbi_status st = forward_one_token(ctx, tokens[i], start_pos + i);
         if (st != HBI_OK) {
@@ -1116,6 +1126,17 @@ static hbi_status llama_reset(hbi_model_context *fctx) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "llama reset: NULL context");
     }
     llama_context *ctx = (llama_context *)fctx->private_data;
+    const hbi_kv_page *page = NULL;
+    if (hbi_kv_context_get_page(ctx->kv_manager, ctx->kv_handle, 0, &page) == HBI_OK && page) {
+        void *k_buf = (void *)(uintptr_t)hbi_tensor_cdata(&page->k_tensor);
+        void *v_buf = (void *)(uintptr_t)hbi_tensor_cdata(&page->v_tensor);
+        if (k_buf) {
+            memset(k_buf, 0, hbi_tensor_nbytes(&page->k_tensor));
+        }
+        if (v_buf) {
+            memset(v_buf, 0, hbi_tensor_nbytes(&page->v_tensor));
+        }
+    }
     return hbi_kv_context_reset(ctx->kv_manager, ctx->kv_handle);
 }
 
@@ -1284,4 +1305,33 @@ const hbi_tensor *hbi_adapter_llama_get_weight(const hbi_model_context *fctx, co
         return NULL;
     }
     return slot;
+}
+
+static const float *layer_kv_ptr(const hbi_model_context *fctx, uint32_t layer, bool is_v) {
+    if (!fctx) {
+        return NULL;
+    }
+    const llama_context *ctx = (const llama_context *)fctx->private_data;
+    if (!ctx || !ctx->initialized || layer >= ctx->num_layers) {
+        return NULL;
+    }
+    const hbi_kv_page *page = NULL;
+    if (hbi_kv_context_get_page(ctx->kv_manager, ctx->kv_handle, 0, &page) != HBI_OK || !page) {
+        return NULL;
+    }
+    const float *base =
+        (const float *)hbi_tensor_cdata(is_v ? &page->v_tensor : &page->k_tensor);
+    if (!base) {
+        return NULL;
+    }
+    size_t layer_stride = (size_t)ctx->max_seq * ctx->num_kv_heads * ctx->head_dim;
+    return base + (size_t)layer * layer_stride;
+}
+
+const float *hbi_adapter_llama_layer_kv_k(const hbi_model_context *fctx, uint32_t layer) {
+    return layer_kv_ptr(fctx, layer, false);
+}
+
+const float *hbi_adapter_llama_layer_kv_v(const hbi_model_context *fctx, uint32_t layer) {
+    return layer_kv_ptr(fctx, layer, true);
 }
