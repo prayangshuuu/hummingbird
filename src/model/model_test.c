@@ -937,6 +937,180 @@ static int test_sharded_errors(void) {
     return 0;
 }
 
+static int test_hf_config_tiny_llama(void) {
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_safetensors_register() == HBI_OK, "register safetensors");
+
+    hbi_load_options opts = {.model_path = "tests/fixtures/tiny_llama",
+                             .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
+    hbi_load_session *s = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &s) == HBI_OK, "load tiny_llama dir");
+
+    const hbi_model_metadata *md = hbi_load_session_metadata(s);
+    ASSERT(md != NULL, "metadata non-NULL");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "architecture"), "llama") == 0,
+           "architecture == llama");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "hf_architecture"), "LlamaForCausalLM") == 0,
+           "hf_architecture == LlamaForCausalLM");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "rope_theta"), "10000") == 0,
+           "rope_theta == 10000");
+
+    uint32_t u = 0;
+    ASSERT(hbi_model_metadata_get_u32(md, "hidden_size", &u) == HBI_OK && u == 64u,
+           "hidden_size == 64");
+    ASSERT(hbi_model_metadata_get_u32(md, "num_key_value_heads", &u) == HBI_OK && u == 2u,
+           "num_key_value_heads == 2");
+    ASSERT(hbi_model_metadata_get_u32(md, "num_attention_heads", &u) == HBI_OK && u == 4u,
+           "num_attention_heads == 4");
+    ASSERT(hbi_model_metadata_get_u32(md, "num_hidden_layers", &u) == HBI_OK && u == 2u,
+           "num_hidden_layers == 2");
+    ASSERT(hbi_model_metadata_get_u32(md, "head_dim", &u) == HBI_OK && u == 16u,
+           "head_dim == 16");
+    ASSERT(hbi_model_metadata_get_u32(md, "vocab_size", &u) == HBI_OK && u == 256u,
+           "vocab_size == 256");
+
+    float f = 0.0f;
+    ASSERT(hbi_model_metadata_get_f32(md, "rope_theta", &f) == HBI_OK && f == 10000.0f,
+           "rope_theta f32 == 10000");
+    ASSERT(hbi_model_metadata_get_f32(md, "rms_norm_eps", &f) == HBI_OK && f > 0.9e-5f &&
+               f < 1.1e-5f,
+           "rms_norm_eps f32 == 1e-5");
+
+    bool b = true;
+    ASSERT(hbi_model_metadata_get_bool(md, "tie_word_embeddings", &b) == HBI_OK && !b,
+           "tie_word_embeddings == false");
+
+    /* Typed getter missing vs malformed checks. */
+    ASSERT(hbi_model_metadata_get_u32(md, "nonexistent_key", &u) == HBI_ERR_NOT_FOUND,
+           "missing u32 -> HBI_ERR_NOT_FOUND");
+    ASSERT(hbi_model_metadata_get_f32(md, "nonexistent_key", &f) == HBI_ERR_NOT_FOUND,
+           "missing f32 -> HBI_ERR_NOT_FOUND");
+    ASSERT(hbi_model_metadata_get_bool(md, "nonexistent_key", &b) == HBI_ERR_NOT_FOUND,
+           "missing bool -> HBI_ERR_NOT_FOUND");
+    ASSERT(hbi_model_metadata_get_u32(md, "architecture", &u) == HBI_ERR_CORRUPT,
+           "malformed u32 -> HBI_ERR_CORRUPT");
+    ASSERT(hbi_model_metadata_get_f32(md, "architecture", &f) == HBI_ERR_CORRUPT,
+           "malformed f32 -> HBI_ERR_CORRUPT");
+    ASSERT(hbi_model_metadata_get_bool(md, "hidden_size", &b) == HBI_ERR_CORRUPT,
+           "malformed bool -> HBI_ERR_CORRUPT");
+
+    hbi_model_load_session_destroy(s);
+    hbi_format_handler_registry_clear();
+    return 0;
+}
+
+static int test_hf_config_variants(void) {
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_safetensors_register() == HBI_OK, "register safetensors");
+
+    const char *dir = "test_tmp_cfg_dir";
+    const char *st_path = "test_tmp_cfg_dir/model.safetensors";
+    const char *cfg_path = "test_tmp_cfg_dir/config.json";
+    const char *gen_path = "test_tmp_cfg_dir/generation_config.json";
+    hbi_path_remove(st_path);
+    hbi_path_remove(cfg_path);
+    hbi_path_remove(gen_path);
+    hbi_path_remove(dir);
+    ASSERT(hbi_dir_create(dir) == HBI_OK, "mkdir cfg dir");
+
+    /* Safetensors has __metadata__.format="pt" and custom="from_st". */
+    const char *st_json = "{\"__metadata__\":{\"format\":\"pt\",\"custom\":\"from_st\"},"
+                          "\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    ASSERT(write_safetensors(st_path, st_json, 4) == 0, "write model.safetensors");
+
+    /* 1. Nested rope_scaling + array eos_token_id + collision override + generation_config.json. */
+    FILE *fc = fopen(cfg_path, "wb");
+    ASSERT(fc != NULL, "open config.json");
+    fputs("{\"model_type\":\"Llama\",\"architectures\":[\"LlamaForCausalLM\"],"
+          "\"hidden_size\":128,\"custom\":\"from_config\","
+          "\"eos_token_id\":[128001,128008,128009],"
+          "\"rope_scaling\":{\"type\":\"yarn\",\"factor\":4.5}}",
+          fc);
+    fclose(fc);
+
+    FILE *fg = fopen(gen_path, "wb");
+    ASSERT(fg != NULL, "open generation_config.json");
+    fputs("{\"eos_token_id\":[128001,128008],\"bos_token_id\":128000,"
+          "\"temperature\":0.7,\"top_p\":0.9,\"top_k\":50}",
+          fg);
+    fclose(fg);
+
+    hbi_load_options opts = {.model_path = dir, .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
+    hbi_load_session *s = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &s) == HBI_OK, "load dir with configs");
+    const hbi_model_metadata *md = hbi_load_session_metadata(s);
+    ASSERT(strcmp(hbi_model_metadata_get(md, "architecture"), "llama") == 0, "lowercase arch");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "custom"), "from_config") == 0,
+           "config.json wins over safetensors __metadata__");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "eos_token_id"), "128001,128008,128009") == 0,
+           "array eos_token_id comma-joined");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "rope_scaling.type"), "yarn") == 0,
+           "nested rope_scaling.type");
+    float rf = 0.0f;
+    ASSERT(hbi_model_metadata_get_f32(md, "rope_scaling.factor", &rf) == HBI_OK && rf == 4.5f,
+           "nested rope_scaling.factor");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "generation.eos_token_id"), "128001,128008") == 0,
+           "generation.eos_token_id");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "generation.bos_token_id"), "128000") == 0,
+           "generation.bos_token_id");
+    float temp = 0.0f, topp = 0.0f;
+    uint32_t topk = 0;
+    ASSERT(hbi_model_metadata_get_f32(md, "generation.temperature", &temp) == HBI_OK &&
+               temp > 0.69f && temp < 0.71f,
+           "generation.temperature");
+    ASSERT(hbi_model_metadata_get_f32(md, "generation.top_p", &topp) == HBI_OK && topp > 0.89f &&
+               topp < 0.91f,
+           "generation.top_p");
+    ASSERT(hbi_model_metadata_get_u32(md, "generation.top_k", &topk) == HBI_OK && topk == 50u,
+           "generation.top_k");
+    hbi_model_load_session_destroy(s);
+
+    /* 2. text_config nesting when top-level lacks hidden_size. */
+    hbi_path_remove(gen_path);
+    fc = fopen(cfg_path, "wb");
+    ASSERT(fc != NULL, "open text_config config.json");
+    fputs("{\"model_type\":\"gemma3\",\"text_config\":{\"hidden_size\":256,\"num_hidden_layers\":4}}",
+          fc);
+    fclose(fc);
+    s = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &s) == HBI_OK, "load text_config dir");
+    md = hbi_load_session_metadata(s);
+    uint32_t hs = 0;
+    ASSERT(hbi_model_metadata_get_u32(md, "hidden_size", &hs) == HBI_OK && hs == 256u,
+           "text_config.hidden_size promoted to top level");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "text_config.hidden_size"), "256") == 0,
+           "dotted text_config.hidden_size also present");
+    hbi_model_load_session_destroy(s);
+
+    /* 3. Overlong array returns error rather than silently truncating. */
+    fc = fopen(cfg_path, "wb");
+    ASSERT(fc != NULL, "open long-array config.json");
+    fputs("{\"hidden_size\":64,\"huge_list\":[", fc);
+    for (int i = 0; i < 1000; ++i) {
+        fprintf(fc, "%s%d", i ? "," : "", 10000 + i);
+    }
+    fputs("]}", fc);
+    fclose(fc);
+    s = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &s) != HBI_OK,
+           "overlong metadata array fails instead of truncating");
+
+    /* 4. Malformed config.json returns HBI_ERR_CORRUPT. */
+    fc = fopen(cfg_path, "wb");
+    ASSERT(fc != NULL, "open malformed config.json");
+    fputs("{bad json", fc);
+    fclose(fc);
+    s = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &s) == HBI_ERR_CORRUPT,
+           "malformed config.json returns HBI_ERR_CORRUPT");
+
+    hbi_path_remove(st_path);
+    hbi_path_remove(cfg_path);
+    hbi_path_remove(dir);
+    hbi_format_handler_registry_clear();
+    return 0;
+}
+
 int main(void) {
     hbi_error_clear();
 
@@ -959,6 +1133,8 @@ int main(void) {
     failures += test_safetensors_corrupt_validation();
     failures += test_directory_and_sharded_load();
     failures += test_sharded_errors();
+    failures += test_hf_config_tiny_llama();
+    failures += test_hf_config_variants();
     failures += test_selftest();
 
     if (failures == 0) {

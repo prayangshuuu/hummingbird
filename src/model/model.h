@@ -114,8 +114,8 @@ hbi_status hbi_model_manifest_validate(const hbi_model_manifest *manifest);
 
 /* ── Model metadata (key-value pairs from the model file) ────────────────── */
 
-#define HBI_METADATA_KEY_MAX 128u
-#define HBI_METADATA_VALUE_MAX 512u
+#define HBI_METADATA_KEY_MAX 256u
+#define HBI_METADATA_VALUE_MAX 4096u
 
 typedef struct hbi_model_metadata hbi_model_metadata;
 
@@ -134,6 +134,17 @@ const char *hbi_model_metadata_get(const hbi_model_metadata *metadata, const cha
 
 /* Number of stored key-value pairs. */
 uint32_t hbi_model_metadata_count(const hbi_model_metadata *metadata);
+
+/* Typed metadata getters.
+ * Return HBI_OK on success, HBI_ERR_NOT_FOUND if `key` is absent,
+ * HBI_ERR_INVALID_ARG on NULL `key` or `out`, and HBI_ERR_CORRUPT if the
+ * stored string cannot be parsed as the requested type. */
+hbi_status hbi_model_metadata_get_u32(const hbi_model_metadata *metadata, const char *key,
+                                      uint32_t *out);
+hbi_status hbi_model_metadata_get_f32(const hbi_model_metadata *metadata, const char *key,
+                                      float *out);
+hbi_status hbi_model_metadata_get_bool(const hbi_model_metadata *metadata, const char *key,
+                                       bool *out);
 
 /* ── Load options ────────────────────────────────────────────────────────── */
 

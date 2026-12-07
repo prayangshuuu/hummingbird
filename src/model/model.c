@@ -8,8 +8,13 @@
 #include "json/json.h"
 #include "platform/platform.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <math.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -381,6 +386,80 @@ uint32_t hbi_model_metadata_count(const hbi_model_metadata *metadata) {
     return metadata ? metadata->count : 0;
 }
 
+hbi_status hbi_model_metadata_get_u32(const hbi_model_metadata *metadata, const char *key,
+                                      uint32_t *out) {
+    if (!key || !out) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "metadata_get_u32: NULL key or out");
+    }
+    const char *raw = hbi_model_metadata_get(metadata, key);
+    if (!raw) {
+        return HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0, "metadata_get_u32: missing '%s'", key);
+    }
+    if (raw[0] == '\0' || raw[0] == '-' || isspace((unsigned char)raw[0])) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_u32: malformed '%s' = '%s'", key,
+                            raw);
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long val = strtoul(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0' || val > (unsigned long)UINT32_MAX) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_u32: invalid uint32 '%s' = '%s'",
+                            key, raw);
+    }
+    *out = (uint32_t)val;
+    return HBI_OK;
+}
+
+hbi_status hbi_model_metadata_get_f32(const hbi_model_metadata *metadata, const char *key,
+                                      float *out) {
+    if (!key || !out) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "metadata_get_f32: NULL key or out");
+    }
+    const char *raw = hbi_model_metadata_get(metadata, key);
+    if (!raw) {
+        return HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0, "metadata_get_f32: missing '%s'", key);
+    }
+    if (raw[0] == '\0' || isspace((unsigned char)raw[0])) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_f32: malformed '%s' = '%s'", key,
+                            raw);
+    }
+    errno = 0;
+    char *end = NULL;
+    double val = strtod(raw, &end);
+    if (errno == ERANGE || end == raw || *end != '\0' || !isfinite(val)) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_f32: invalid float '%s' = '%s'", key,
+                            raw);
+    }
+    float f = (float)val;
+    if (!isfinite(f)) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_f32: float overflow '%s' = '%s'",
+                            key, raw);
+    }
+    *out = f;
+    return HBI_OK;
+}
+
+hbi_status hbi_model_metadata_get_bool(const hbi_model_metadata *metadata, const char *key,
+                                       bool *out) {
+    if (!key || !out) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "metadata_get_bool: NULL key or out");
+    }
+    const char *raw = hbi_model_metadata_get(metadata, key);
+    if (!raw) {
+        return HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0, "metadata_get_bool: missing '%s'", key);
+    }
+    if (strcmp(raw, "true") == 0 || strcmp(raw, "1") == 0) {
+        *out = true;
+        return HBI_OK;
+    }
+    if (strcmp(raw, "false") == 0 || strcmp(raw, "0") == 0) {
+        *out = false;
+        return HBI_OK;
+    }
+    return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_bool: invalid bool '%s' = '%s'", key,
+                        raw);
+}
+
 /* ── Load session ────────────────────────────────────────────────────────── */
 
 static hbi_status load_session_create(hbi_allocator *allocator, hbi_load_session **out) {
@@ -543,6 +622,275 @@ static hbi_status read_entire_file(hbi_allocator *a, const char *path, char **ou
     buf[len] = '\0';
     *out_buf = buf;
     *out_len = len;
+    return HBI_OK;
+}
+
+static hbi_status format_json_scalar(const hbi_json_value *v, char *buf, size_t cap,
+                                     size_t *out_len) {
+    if (hbi_json_is_bool(v)) {
+        const char *s = hbi_json_as_bool(v) ? "true" : "false";
+        size_t l = strlen(s);
+        if (l >= cap) {
+            return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "metadata: bool scalar too long");
+        }
+        memcpy(buf, s, l + 1);
+        if (out_len) {
+            *out_len = l;
+        }
+        return HBI_OK;
+    }
+    if (hbi_json_is_number(v)) {
+        double d = hbi_json_as_number(v);
+        int w = 0;
+        /* Format exact integers without scientific notation; avoid UB by bounding
+         * to [-9007199254740992.0, 9007199254740992.0] (2^53) before casting. */
+        if (d >= -9007199254740992.0 && d <= 9007199254740992.0 && d == (double)(int64_t)d) {
+            w = snprintf(buf, cap, "%lld", (long long)(int64_t)d);
+        } else {
+            w = snprintf(buf, cap, "%.9g", d);
+        }
+        if (w < 0 || (size_t)w >= cap) {
+            return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "metadata: number format overflow");
+        }
+        if (out_len) {
+            *out_len = (size_t)w;
+        }
+        return HBI_OK;
+    }
+    if (hbi_json_is_string(v)) {
+        const char *s = hbi_json_as_string(v);
+        size_t l = strlen(s);
+        if (l >= cap) {
+            return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "metadata: string value exceeds limit");
+        }
+        memcpy(buf, s, l + 1);
+        if (out_len) {
+            *out_len = l;
+        }
+        return HBI_OK;
+    }
+    return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "metadata: non-scalar JSON value");
+}
+
+static bool is_json_scalar(const hbi_json_value *v) {
+    return hbi_json_is_bool(v) || hbi_json_is_number(v) || hbi_json_is_string(v);
+}
+
+static hbi_status format_json_scalar_or_array(const hbi_json_value *v, char *buf, size_t cap) {
+    if (is_json_scalar(v)) {
+        return format_json_scalar(v, buf, cap, NULL);
+    }
+    if (!hbi_json_is_array(v)) {
+        return HBI_ERR_UNSUPPORTED;
+    }
+    size_t count = hbi_json_array_count(v);
+    size_t pos = 0;
+    buf[0] = '\0';
+    for (size_t i = 0; i < count; ++i) {
+        const hbi_json_value *elem = hbi_json_array_at(v, i);
+        if (!is_json_scalar(elem)) {
+            return HBI_ERR_UNSUPPORTED;
+        }
+        if (i > 0) {
+            if (pos + 1 >= cap) {
+                return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0,
+                                   "metadata: array exceeds HBI_METADATA_VALUE_MAX");
+            }
+            buf[pos++] = ',';
+        }
+        size_t elem_len = 0;
+        hbi_status st = format_json_scalar(elem, buf + pos, cap - pos, &elem_len);
+        if (st != HBI_OK) {
+            return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0,
+                               "metadata: array exceeds HBI_METADATA_VALUE_MAX");
+        }
+        pos += elem_len;
+    }
+    buf[pos] = '\0';
+    return HBI_OK;
+}
+
+static hbi_status flatten_json_object(hbi_model_metadata *md, const hbi_json_value *obj,
+                                      const char *prefix) {
+    size_t n = hbi_json_object_count(obj);
+    char key_buf[HBI_METADATA_KEY_MAX];
+    char val_buf[HBI_METADATA_VALUE_MAX];
+
+    for (size_t i = 0; i < n; ++i) {
+        const char *k = NULL;
+        const hbi_json_value *v = NULL;
+        if (!hbi_json_object_member_at(obj, i, &k, &v) || !k || !v) {
+            continue;
+        }
+        if (hbi_json_kind_of(v) == HBI_JSON_NULL) {
+            continue;
+        }
+
+        int kw = (prefix && prefix[0] != '\0')
+                     ? snprintf(key_buf, sizeof(key_buf), "%s.%s", prefix, k)
+                     : snprintf(key_buf, sizeof(key_buf), "%s", k);
+        if (kw < 0 || (size_t)kw >= sizeof(key_buf)) {
+            return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0, "config: key '%s' exceeds limit", k);
+        }
+
+        if (hbi_json_is_object(v)) {
+            hbi_status st = flatten_json_object(md, v, key_buf);
+            if (st != HBI_OK) {
+                return st;
+            }
+        } else if (is_json_scalar(v) || hbi_json_is_array(v)) {
+            hbi_status st = format_json_scalar_or_array(v, val_buf, sizeof(val_buf));
+            if (st == HBI_ERR_UNSUPPORTED) {
+                continue; /* skip arrays of objects/nested arrays */
+            }
+            if (st != HBI_OK) {
+                return st;
+            }
+            st = hbi_model_metadata_set(md, key_buf, val_buf);
+            if (st != HBI_OK) {
+                return st;
+            }
+        }
+    }
+    return HBI_OK;
+}
+
+static hbi_status apply_arch_aliases(hbi_model_metadata *md, const hbi_json_value *obj) {
+    const hbi_json_value *mt = hbi_json_object_get(obj, "model_type");
+    if (hbi_json_is_string(mt)) {
+        const char *s = hbi_json_as_string(mt);
+        if (s && s[0] != '\0') {
+            char lower[HBI_METADATA_VALUE_MAX];
+            size_t len = strlen(s);
+            if (len >= sizeof(lower)) {
+                return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "config: model_type too long");
+            }
+            for (size_t i = 0; i < len; ++i) {
+                lower[i] = (char)tolower((unsigned char)s[i]);
+            }
+            lower[len] = '\0';
+            hbi_status st = hbi_model_metadata_set(md, "architecture", lower);
+            if (st != HBI_OK) {
+                return st;
+            }
+        }
+    }
+    const hbi_json_value *archs = hbi_json_object_get(obj, "architectures");
+    if (hbi_json_is_array(archs) && hbi_json_array_count(archs) > 0) {
+        const hbi_json_value *a0 = hbi_json_array_at(archs, 0);
+        if (hbi_json_is_string(a0)) {
+            hbi_status st = hbi_model_metadata_set(md, "hf_architecture", hbi_json_as_string(a0));
+            if (st != HBI_OK) {
+                return st;
+            }
+        }
+    }
+    return HBI_OK;
+}
+
+static hbi_status load_hf_config_json(hbi_load_session *session) {
+    hbi_allocator *a = session->allocator;
+    char *cfg_path = alloc_join_path(a, session->model_dir, "config.json");
+    if (!cfg_path) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "config.json: OOM");
+    }
+    if (!hbi_path_exists(cfg_path) || hbi_path_is_dir(cfg_path)) {
+        hbi_free(a, cfg_path);
+        return HBI_OK;
+    }
+
+    char *json_buf = NULL;
+    size_t json_len = 0;
+    hbi_status st = read_entire_file(a, cfg_path, &json_buf, &json_len);
+    hbi_free(a, cfg_path);
+    if (st != HBI_OK) {
+        return st;
+    }
+
+    hbi_json_value *root = NULL;
+    st = hbi_json_parse(json_buf, json_len, a, &root);
+    hbi_free(a, json_buf);
+    if (st != HBI_OK) {
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "config.json: invalid JSON");
+    }
+    if (!hbi_json_is_object(root)) {
+        hbi_json_free(root, a);
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "config.json: root is not an object");
+    }
+
+    st = flatten_json_object(session->metadata, root, "");
+    if (st == HBI_OK) {
+        st = apply_arch_aliases(session->metadata, root);
+    }
+
+    if (st == HBI_OK && hbi_json_object_get(root, "hidden_size") == NULL) {
+        const hbi_json_value *tc = hbi_json_object_get(root, "text_config");
+        if (hbi_json_is_object(tc)) {
+            st = flatten_json_object(session->metadata, tc, "");
+            if (st == HBI_OK && !hbi_model_metadata_get(session->metadata, "architecture")) {
+                st = apply_arch_aliases(session->metadata, tc);
+            }
+        }
+    }
+
+    hbi_json_free(root, a);
+    return st;
+}
+
+static hbi_status load_hf_generation_config_json(hbi_load_session *session) {
+    hbi_allocator *a = session->allocator;
+    char *gpath = alloc_join_path(a, session->model_dir, "generation_config.json");
+    if (!gpath) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "generation_config.json: OOM");
+    }
+    if (!hbi_path_exists(gpath) || hbi_path_is_dir(gpath)) {
+        hbi_free(a, gpath);
+        return HBI_OK;
+    }
+
+    char *json_buf = NULL;
+    size_t json_len = 0;
+    hbi_status st = read_entire_file(a, gpath, &json_buf, &json_len);
+    hbi_free(a, gpath);
+    if (st != HBI_OK) {
+        return st;
+    }
+
+    hbi_json_value *root = NULL;
+    st = hbi_json_parse(json_buf, json_len, a, &root);
+    hbi_free(a, json_buf);
+    if (st != HBI_OK) {
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "generation_config.json: invalid JSON");
+    }
+    if (!hbi_json_is_object(root)) {
+        hbi_json_free(root, a);
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "generation_config.json: root is not an object");
+    }
+
+    static const char *const k_gen_keys[] = {"eos_token_id", "bos_token_id", "temperature",
+                                             "top_p", "top_k"};
+    char val_buf[HBI_METADATA_VALUE_MAX];
+    char meta_key[HBI_METADATA_KEY_MAX];
+
+    for (size_t i = 0; i < HB_ARRAY_LEN(k_gen_keys); ++i) {
+        const hbi_json_value *v = hbi_json_object_get(root, k_gen_keys[i]);
+        if (!v || hbi_json_kind_of(v) == HBI_JSON_NULL) {
+            continue;
+        }
+        st = format_json_scalar_or_array(v, val_buf, sizeof(val_buf));
+        if (st != HBI_OK) {
+            hbi_json_free(root, a);
+            return st;
+        }
+        snprintf(meta_key, sizeof(meta_key), "generation.%s", k_gen_keys[i]);
+        st = hbi_model_metadata_set(session->metadata, meta_key, val_buf);
+        if (st != HBI_OK) {
+            hbi_json_free(root, a);
+            return st;
+        }
+    }
+
+    hbi_json_free(root, a);
     return HBI_OK;
 }
 
@@ -1019,6 +1367,14 @@ hbi_status hbi_model_load(const hbi_load_options *options, hbi_allocator *alloca
         if (st == HBI_OK) {
             st = handler->parse_metadata(options->model_path, allocator, session->manifest,
                                          session->metadata);
+        }
+    }
+    /* 4b. For directory loads, flatten config.json and generation_config.json
+     *     after format metadata parsing so config.json wins on collisions. */
+    if (st == HBI_OK && hbi_path_is_dir(options->model_path)) {
+        st = load_hf_config_json(session);
+        if (st == HBI_OK) {
+            st = load_hf_generation_config_json(session);
         }
     }
     session->stats.metadata_parse_time_ns = hbi_time_monotonic_ns() - t_parse_start;
