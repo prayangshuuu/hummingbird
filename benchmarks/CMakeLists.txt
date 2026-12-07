@@ -41,12 +41,12 @@ hb_apply_common(bench_threadpool)
 # backends/cpu/ for hb_backend_cpu_register_kernels().
 add_executable(bench_kernel bench_kernel.c)
 target_include_directories(bench_kernel PRIVATE "${PROJECT_SOURCE_DIR}/backends/cpu")
-target_link_libraries(bench_kernel PRIVATE hb_backend_cpu hb_kernel hb_platform hb_common)
+target_link_libraries(bench_kernel PRIVATE hb_backend_cpu)
 hb_apply_common(bench_kernel)
 
 add_executable(bench_graph bench_graph.c)
 target_include_directories(bench_graph PRIVATE "${PROJECT_SOURCE_DIR}/backends/cpu")
-target_link_libraries(bench_graph PRIVATE hb_executor hb_graph hb_backend_cpu hb_kernel hb_tensor hb_memory hb_platform hb_common)
+target_link_libraries(bench_graph PRIVATE hb_executor hb_backend_cpu)
 hb_apply_common(bench_graph)
 
 # Streaming Engine benchmarks (Milestone M4)

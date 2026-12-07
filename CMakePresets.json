@@ -26,6 +26,29 @@
       }
     },
     {
+      "name": "dev-make",
+      "displayName": "Dev — Unix Makefiles (Debug, tests on)",
+      "description": "Day-to-day development build using Unix Makefiles: Debug, all warnings, tests enabled.",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build-make",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "HB_BUILD_TESTS": "ON",
+        "HB_WARNINGS_AS_ERRORS": "ON"
+      }
+    },
+    {
+      "name": "asan-make",
+      "displayName": "ASan+UBSan — Unix Makefiles (Debug)",
+      "description": "Debug build with AddressSanitizer and UndefinedBehaviorSanitizer using Unix Makefiles.",
+      "inherits": "dev-make",
+      "binaryDir": "${sourceDir}/build-asan-make",
+      "cacheVariables": {
+        "HB_ENABLE_ASAN": "ON",
+        "HB_ENABLE_UBSAN": "ON"
+      }
+    },
+    {
       "name": "release",
       "displayName": "Release",
       "description": "Optimized build for benchmarking and packaging.",
@@ -41,6 +64,8 @@
   "buildPresets": [
     { "name": "dev", "configurePreset": "dev" },
     { "name": "asan", "configurePreset": "asan" },
+    { "name": "dev-make", "configurePreset": "dev-make" },
+    { "name": "asan-make", "configurePreset": "asan-make" },
     { "name": "release", "configurePreset": "release" }
   ],
   "testPresets": [
@@ -53,6 +78,17 @@
     {
       "name": "asan",
       "configurePreset": "asan",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "dev-make",
+      "configurePreset": "dev-make",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error", "stopOnFailure": false }
+    },
+    {
+      "name": "asan-make",
+      "configurePreset": "asan-make",
       "output": { "outputOnFailure": true }
     },
     {

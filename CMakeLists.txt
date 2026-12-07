@@ -49,8 +49,15 @@ endif()
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules")
 
 # Shared paths used by every module's CMakeLists.
-set(HB_SRC_DIR     "${CMAKE_CURRENT_SOURCE_DIR}/src")
-set(HB_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
+set(HB_SRC_DIR         "${CMAKE_CURRENT_SOURCE_DIR}/src")
+set(HB_INCLUDE_DIR     "${CMAKE_CURRENT_SOURCE_DIR}/include")
+set(HB_GEN_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/include")
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/hummingbird_version.h.in"
+    "${HB_GEN_INCLUDE_DIR}/hummingbird/hummingbird_version.h"
+    @ONLY
+)
 
 # ── Options: what to build ───────────────────────────────────────────────────
 option(HB_BUILD_TESTS      "Build unit tests and register them with CTest" ON)
@@ -125,6 +132,8 @@ endif()
 include(GNUInstallDirs)
 install(DIRECTORY "${HB_INCLUDE_DIR}/hummingbird"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(FILES "${HB_GEN_INCLUDE_DIR}/hummingbird/hummingbird_version.h"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/hummingbird")
 install(TARGETS hummingbird
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"

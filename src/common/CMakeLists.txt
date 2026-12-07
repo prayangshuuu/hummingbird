@@ -4,7 +4,7 @@ add_library(hb_common STATIC common.c error.c)
 add_library(hummingbird::common ALIAS hb_common)
 
 target_include_directories(hb_common
-    PUBLIC "${HB_SRC_DIR}" "${HB_INCLUDE_DIR}")
+    PUBLIC "${HB_SRC_DIR}" "${HB_INCLUDE_DIR}" "${HB_GEN_INCLUDE_DIR}")
 
 hb_apply_common(hb_common)
 

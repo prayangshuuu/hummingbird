@@ -108,11 +108,8 @@ int hbi_error_format(char *buf, size_t cap);
     hbi_error_setf_at((status), (os_errno), __FILE__, __LINE__, __func__, __VA_ARGS__)
 
 /* ── Version ───────────────────────────────────────────────────────────────
- * Bootstrap placeholder; the real version is injected by the build system
- * (see cmake/, project() version) once the ABI stabilizes. */
-#define HB_VERSION_MAJOR 0
-#define HB_VERSION_MINOR 1
-#define HB_VERSION_PATCH 0
+ * Derived from CMake project(VERSION ...) via the generated version header. */
+#include "hummingbird/hummingbird_version.h"
 
 /* ── Portability helpers ─────────────────────────────────────────────────────
  * Thread-local storage keyword, spelled portably across C11 / GNU / MSVC. Used

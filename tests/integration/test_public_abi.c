@@ -16,10 +16,22 @@ int main(void) {
         return 1;
     }
 
-    /* Version string is present and non-empty. */
+    /* Version string is present, non-empty, matches macros, and is not "0.0.0". */
     const char *vs = hb_version_string();
     if (vs == NULL || strlen(vs) == 0) {
         fprintf(stderr, "empty version string\n");
+        return 1;
+    }
+    char expected_vs[64];
+    snprintf(expected_vs, sizeof(expected_vs), "%d.%d.%d", HB_VERSION_MAJOR, HB_VERSION_MINOR,
+             HB_VERSION_PATCH);
+    if (strcmp(vs, expected_vs) != 0) {
+        fprintf(stderr, "version string mismatch: runtime '%s' vs expected '%s'\n", vs,
+                expected_vs);
+        return 1;
+    }
+    if (strcmp(vs, "0.0.0") == 0) {
+        fprintf(stderr, "version string is still placeholder '0.0.0'\n");
         return 1;
     }
 

@@ -28,9 +28,7 @@ extern "C" {
 #endif
 
 /* ── Semantic version of the library / ABI ─────────────────────────────── */
-#define HB_VERSION_MAJOR 0
-#define HB_VERSION_MINOR 1
-#define HB_VERSION_PATCH 0
+#include "hummingbird/hummingbird_version.h"
 
 /* Packed integer form: MAJOR*10000 + MINOR*100 + PATCH. */
 #define HB_VERSION (HB_VERSION_MAJOR * 10000 + HB_VERSION_MINOR * 100 + HB_VERSION_PATCH)
@@ -54,7 +52,7 @@ typedef enum hb_status {
 /* ── Version / diagnostics ──────────────────────────────────────────────── */
 
 /* Runtime library version (may differ from the compile-time HB_VERSION the
- * caller built against). Never NULL; e.g. "0.0.0". */
+ * caller built against). Never NULL; e.g. "0.1.0". */
 const char *hb_version_string(void);
 
 /* Packed runtime version integer (see HB_VERSION). */

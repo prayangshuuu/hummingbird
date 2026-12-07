@@ -30,7 +30,7 @@ add_subdirectory(runtime)
 # ── Aggregate library: the embeddable engine (stable C ABI) ──
 add_library(hummingbird STATIC hummingbird.c)
 add_library(hummingbird::hummingbird ALIAS hummingbird)
-target_include_directories(hummingbird PUBLIC "${HB_INCLUDE_DIR}" PRIVATE "${HB_SRC_DIR}")
+target_include_directories(hummingbird PUBLIC "${HB_INCLUDE_DIR}" "${HB_GEN_INCLUDE_DIR}" PRIVATE "${HB_SRC_DIR}")
 # Linking runtime transitively pulls in every core module.
 target_link_libraries(hummingbird PUBLIC hb_runtime)
 hb_apply_common(hummingbird)

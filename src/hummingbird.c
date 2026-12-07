@@ -14,7 +14,7 @@
 #include <stddef.h>
 
 const char *hb_version_string(void) {
-    return "0.0.0";
+    return HB_VERSION_STRING;
 }
 
 int hb_version(void) {
