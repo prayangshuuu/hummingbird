@@ -30,6 +30,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -905,6 +906,253 @@ hbi_status hbi_path_remove(const char *path) {
     }
 #endif
     return HBI_OK;
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * Read-only memory-mapped files
+ * ════════════════════════════════════════════════════════════════════════ */
+
+struct hbi_file_map {
+    void *data;
+    uint64_t size;
+};
+
+hbi_status hbi_file_map_open(hbi_file_map **out, const char *path) {
+    if (out == NULL || path == NULL) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "file_map_open: NULL arg");
+    }
+    *out = NULL;
+
+    hbi_file_map *m = (hbi_file_map *)calloc(1, sizeof(*m));
+    if (m == NULL) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "file_map_open: OOM");
+    }
+
+#if defined(_WIN32)
+    {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+        if (wlen <= 0) {
+            int e = hbi_os_errno();
+            free(m);
+            return HBI_ERR_SETF(HBI_ERR_IO, e, "file_map_open: path conversion failed '%s'", path);
+        }
+        wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+        if (wpath == NULL) {
+            free(m);
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "file_map_open: OOM");
+        }
+        MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
+
+        HANDLE fh = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+        free(wpath);
+        if (fh == INVALID_HANDLE_VALUE) {
+            int e = hbi_os_errno();
+            hbi_status st = (e == (int)ERROR_FILE_NOT_FOUND || e == (int)ERROR_PATH_NOT_FOUND)
+                                ? HBI_ERR_NOT_FOUND
+                                : HBI_ERR_IO;
+            free(m);
+            return HBI_ERR_SETF(st, e, "file_map_open: CreateFileW '%s' failed", path);
+        }
+
+        LARGE_INTEGER fsz;
+        if (!GetFileSizeEx(fh, &fsz) || fsz.QuadPart < 0) {
+            int e = hbi_os_errno();
+            CloseHandle(fh);
+            free(m);
+            return HBI_ERR_SETF(HBI_ERR_IO, e, "file_map_open: GetFileSizeEx '%s' failed", path);
+        }
+
+        uint64_t size = (uint64_t)fsz.QuadPart;
+        if (size == 0) {
+            CloseHandle(fh);
+            m->data = NULL;
+            m->size = 0;
+            *out = m;
+            return HBI_OK;
+        }
+        if (size > (uint64_t)SIZE_MAX) {
+            CloseHandle(fh);
+            free(m);
+            return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
+                               "file_map_open: file exceeds address space");
+        }
+
+        HANDLE mh = CreateFileMappingW(fh, NULL, PAGE_READONLY, 0, 0, NULL);
+        if (mh == NULL) {
+            int e = hbi_os_errno();
+            CloseHandle(fh);
+            free(m);
+            return HBI_ERR_SETF(HBI_ERR_IO, e, "file_map_open: CreateFileMappingW '%s' failed",
+                                path);
+        }
+
+        void *view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+        int e = hbi_os_errno();
+        CloseHandle(mh);
+        CloseHandle(fh);
+        if (view == NULL) {
+            free(m);
+            return HBI_ERR_SETF(HBI_ERR_IO, e, "file_map_open: MapViewOfFile '%s' failed", path);
+        }
+        m->data = view;
+        m->size = size;
+    }
+#else
+    {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            int e = errno;
+            hbi_status st = (e == ENOENT) ? HBI_ERR_NOT_FOUND : HBI_ERR_IO;
+            free(m);
+            return HBI_ERR_SETF(st, e, "file_map_open: open '%s' failed", path);
+        }
+
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            int e = errno;
+            close(fd);
+            free(m);
+            return HBI_ERR_SETF(HBI_ERR_IO, e, "file_map_open: fstat '%s' failed", path);
+        }
+        if (!S_ISREG(st.st_mode)) {
+            close(fd);
+            free(m);
+            return HBI_ERR_SETF(HBI_ERR_IO, EISDIR, "file_map_open: '%s' is not a regular file",
+                                path);
+        }
+        if (st.st_size < 0) {
+            close(fd);
+            free(m);
+            return HBI_ERR_SETF(HBI_ERR_IO, 0, "file_map_open: negative size for '%s'", path);
+        }
+
+        uint64_t size = (uint64_t)st.st_size;
+        if (size == 0) {
+            close(fd);
+            m->data = NULL;
+            m->size = 0;
+            *out = m;
+            return HBI_OK;
+        }
+        if (size > (uint64_t)SIZE_MAX) {
+            close(fd);
+            free(m);
+            return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
+                               "file_map_open: file exceeds address space");
+        }
+
+        void *addr = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
+        int e = errno;
+        close(fd);
+        if (addr == MAP_FAILED) {
+            free(m);
+            return HBI_ERR_SETF(HBI_ERR_IO, e, "file_map_open: mmap '%s' failed", path);
+        }
+        m->data = addr;
+        m->size = size;
+    }
+#endif
+
+    *out = m;
+    return HBI_OK;
+}
+
+const void *hbi_file_map_data(const hbi_file_map *m) {
+    return m ? m->data : NULL;
+}
+
+uint64_t hbi_file_map_size(const hbi_file_map *m) {
+    return m ? m->size : 0u;
+}
+
+hbi_status hbi_file_map_advise(hbi_file_map *m, uint64_t offset, uint64_t len, hbi_map_advice a) {
+    if (m == NULL) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "file_map_advise: NULL map");
+    }
+    if (offset > m->size || len > m->size - offset) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "file_map_advise: range out of bounds");
+    }
+
+    int valid_mode = 1;
+    switch (a) {
+    case HBI_MAP_ADVICE_NORMAL:
+    case HBI_MAP_ADVICE_SEQUENTIAL:
+    case HBI_MAP_ADVICE_RANDOM:
+    case HBI_MAP_ADVICE_WILLNEED:
+    case HBI_MAP_ADVICE_DONTNEED:
+        break;
+    default:
+        valid_mode = 0;
+        break;
+    }
+    if (!valid_mode) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "file_map_advise: invalid advice");
+    }
+
+    if (m->size == 0 || m->data == NULL || len == 0) {
+        return HBI_OK;
+    }
+
+    size_t pg = hbi_page_size();
+    uint64_t pg_mask = (uint64_t)(pg - 1u);
+    uint64_t aligned_off = offset & ~pg_mask;
+    uint64_t delta = offset - aligned_off;
+    uint64_t aligned_len = (len <= UINT64_MAX - delta) ? (len + delta) : UINT64_MAX;
+    if (aligned_len > (uint64_t)SIZE_MAX) {
+        aligned_len = (uint64_t)SIZE_MAX;
+    }
+    void *ptr = (void *)((unsigned char *)m->data + (size_t)aligned_off);
+
+#if defined(_WIN32)
+    if (a == HBI_MAP_ADVICE_WILLNEED) {
+        WIN32_MEMORY_RANGE_ENTRY range;
+        range.VirtualAddress = ptr;
+        range.NumberOfBytes = (SIZE_T)aligned_len;
+        (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+    }
+    return HBI_OK;
+#else
+    int posix_adv = POSIX_MADV_NORMAL;
+    switch (a) {
+    case HBI_MAP_ADVICE_NORMAL:
+        posix_adv = POSIX_MADV_NORMAL;
+        break;
+    case HBI_MAP_ADVICE_SEQUENTIAL:
+        posix_adv = POSIX_MADV_SEQUENTIAL;
+        break;
+    case HBI_MAP_ADVICE_RANDOM:
+        posix_adv = POSIX_MADV_RANDOM;
+        break;
+    case HBI_MAP_ADVICE_WILLNEED:
+        posix_adv = POSIX_MADV_WILLNEED;
+        break;
+    case HBI_MAP_ADVICE_DONTNEED:
+        posix_adv = POSIX_MADV_DONTNEED;
+        break;
+    }
+    int rc = posix_madvise(ptr, (size_t)aligned_len, posix_adv);
+    if (rc != 0) {
+        return HBI_ERR_SET(HBI_ERR_IO, rc, "posix_madvise failed");
+    }
+    return HBI_OK;
+#endif
+}
+
+void hbi_file_map_close(hbi_file_map *m) {
+    if (m == NULL) {
+        return;
+    }
+#if defined(_WIN32)
+    if (m->data != NULL && m->size > 0) {
+        UnmapViewOfFile(m->data);
+    }
+#else
+    if (m->data != NULL && m->size > 0) {
+        munmap(m->data, (size_t)m->size);
+    }
+#endif
+    free(m);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════

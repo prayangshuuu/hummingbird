@@ -23,6 +23,7 @@ Implemented (Phase 5, runtime foundation). No inference logic. Provides:
   latch built on mutex+cond.
 - **Filesystem** — 64-bit-offset, binary-mode `hbi_file_*` including a
   thread-safe positional `hbi_file_pread` (the weight streamer depends on it),
+  `hbi_file_map_*` read-only file mappings (`mmap` / `MapViewOfFile` + `advise`),
   plus `hbi_path_exists`/`hbi_path_remove`.
 
 Backends: Win32 and POSIX, selected by `#ifdef _WIN32` **inside `platform.c`**.

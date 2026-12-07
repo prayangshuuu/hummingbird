@@ -173,6 +173,26 @@ hbi_status hbi_file_size(hbi_file *f, uint64_t *out_size);
 bool hbi_path_exists(const char *path);
 hbi_status hbi_path_remove(const char *path); /* HBI_ERR_NOT_FOUND if absent */
 
+/* ── Read-only memory-mapped files ─────────────────────────────────────────
+ * Maps an entire file read-only into the process address space. Empty (0-byte)
+ * files succeed with size == 0 and data == NULL; callers must check size before
+ * dereferencing data. Missing files fail with HBI_ERR_NOT_FOUND. */
+typedef struct hbi_file_map hbi_file_map; /* opaque */
+
+typedef enum hbi_map_advice {
+    HBI_MAP_ADVICE_NORMAL = 0,
+    HBI_MAP_ADVICE_SEQUENTIAL,
+    HBI_MAP_ADVICE_RANDOM,
+    HBI_MAP_ADVICE_WILLNEED,
+    HBI_MAP_ADVICE_DONTNEED
+} hbi_map_advice;
+
+hbi_status hbi_file_map_open(hbi_file_map **out, const char *path);
+const void *hbi_file_map_data(const hbi_file_map *m);
+uint64_t hbi_file_map_size(const hbi_file_map *m);
+hbi_status hbi_file_map_advise(hbi_file_map *m, uint64_t offset, uint64_t len, hbi_map_advice a);
+void hbi_file_map_close(hbi_file_map *m); /* NULL-safe */
+
 /* ── Module identity / self-test (mirrors every core module) ──────────────── */
 const char *hbi_platform_name(void);
 hbi_status hbi_platform_selftest(void);

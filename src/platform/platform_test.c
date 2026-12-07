@@ -259,6 +259,119 @@ static void test_os_error(void) {
     HBI_CHECK(hbi_os_strerror(0, NULL, 0) == 0);
 }
 
+static void test_file_map_read_and_compare(void) {
+    const char *path = "hb_platform_map_test.tmp";
+    uint8_t payload[8192];
+    for (size_t i = 0; i < sizeof(payload); ++i) {
+        payload[i] = (uint8_t)((i * 31u + 7u) & 0xFFu);
+    }
+
+    hbi_path_remove(path);
+    hbi_file *f = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_open(&f, path, HBI_FILE_WRITE), HBI_OK);
+    size_t wrote = 0;
+    HBI_CHECK_EQ_INT(hbi_file_write(f, payload, sizeof(payload), &wrote), HBI_OK);
+    HBI_CHECK_EQ_INT(wrote, (long long)sizeof(payload));
+    HBI_CHECK_EQ_INT(hbi_file_close(f), HBI_OK);
+
+    hbi_file_map *m = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_map_open(&m, path), HBI_OK);
+    HBI_CHECK(m != NULL);
+    HBI_CHECK_EQ_INT((long long)hbi_file_map_size(m), (long long)sizeof(payload));
+    const void *data = hbi_file_map_data(m);
+    HBI_CHECK(data != NULL);
+    HBI_CHECK(memcmp(data, payload, sizeof(payload)) == 0);
+
+    hbi_file_map_close(m);
+    hbi_file_map_close(NULL);
+    HBI_CHECK_EQ_INT(hbi_path_remove(path), HBI_OK);
+}
+
+static void test_file_map_advise_modes(void) {
+    const char *path = "hb_platform_advise_test.tmp";
+    uint8_t payload[8192];
+    memset(payload, 0xA5, sizeof(payload));
+
+    hbi_path_remove(path);
+    hbi_file *f = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_open(&f, path, HBI_FILE_WRITE), HBI_OK);
+    size_t wrote = 0;
+    HBI_CHECK_EQ_INT(hbi_file_write(f, payload, sizeof(payload), &wrote), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_file_close(f), HBI_OK);
+
+    hbi_file_map *m = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_map_open(&m, path), HBI_OK);
+
+    static const hbi_map_advice modes[] = {
+        HBI_MAP_ADVICE_NORMAL,   HBI_MAP_ADVICE_SEQUENTIAL, HBI_MAP_ADVICE_RANDOM,
+        HBI_MAP_ADVICE_WILLNEED, HBI_MAP_ADVICE_DONTNEED,
+    };
+    for (size_t i = 0; i < HB_ARRAY_LEN(modes); ++i) {
+        HBI_CHECK_EQ_INT(hbi_file_map_advise(m, 123u, 4096u, modes[i]), HBI_OK);
+    }
+    HBI_CHECK_EQ_INT(hbi_file_map_advise(m, 9000u, 10u, HBI_MAP_ADVICE_NORMAL),
+                     HBI_ERR_INVALID_ARG);
+    HBI_CHECK_EQ_INT(hbi_file_map_advise(NULL, 0u, 0u, HBI_MAP_ADVICE_NORMAL),
+                     HBI_ERR_INVALID_ARG);
+
+    hbi_file_map_close(m);
+    HBI_CHECK_EQ_INT(hbi_path_remove(path), HBI_OK);
+}
+
+static void test_file_map_missing_file(void) {
+    hbi_file_map *m = (hbi_file_map *)0x1;
+    HBI_CHECK_EQ_INT(hbi_file_map_open(&m, "definitely_missing_map_file.bin"), HBI_ERR_NOT_FOUND);
+    HBI_CHECK(m == NULL);
+
+    HBI_CHECK_EQ_INT(hbi_file_map_open(NULL, "x"), HBI_ERR_INVALID_ARG);
+    HBI_CHECK_EQ_INT(hbi_file_map_open(&m, NULL), HBI_ERR_INVALID_ARG);
+}
+
+static void test_file_map_empty_file(void) {
+    const char *path = "hb_platform_empty_map.tmp";
+    hbi_path_remove(path);
+
+    hbi_file *f = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_open(&f, path, HBI_FILE_WRITE), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_file_close(f), HBI_OK);
+
+    hbi_file_map *m = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_map_open(&m, path), HBI_OK);
+    HBI_CHECK(m != NULL);
+    HBI_CHECK_EQ_INT((long long)hbi_file_map_size(m), 0);
+    HBI_CHECK(hbi_file_map_data(m) == NULL);
+    HBI_CHECK_EQ_INT(hbi_file_map_advise(m, 0, 0, HBI_MAP_ADVICE_SEQUENTIAL), HBI_OK);
+
+    hbi_file_map_close(m);
+    HBI_CHECK_EQ_INT(hbi_path_remove(path), HBI_OK);
+}
+
+static void test_file_map_double_map(void) {
+    const char *path = "hb_platform_double_map.tmp";
+    const char payload[] = "Double map payload verification";
+    hbi_path_remove(path);
+
+    hbi_file *f = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_open(&f, path, HBI_FILE_WRITE), HBI_OK);
+    size_t wrote = 0;
+    HBI_CHECK_EQ_INT(hbi_file_write(f, payload, sizeof(payload), &wrote), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_file_close(f), HBI_OK);
+
+    hbi_file_map *m1 = NULL;
+    hbi_file_map *m2 = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_map_open(&m1, path), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_file_map_open(&m2, path), HBI_OK);
+    HBI_CHECK(m1 != m2);
+    HBI_CHECK_EQ_INT((long long)hbi_file_map_size(m1), (long long)sizeof(payload));
+    HBI_CHECK_EQ_INT((long long)hbi_file_map_size(m2), (long long)sizeof(payload));
+    HBI_CHECK(memcmp(hbi_file_map_data(m1), payload, sizeof(payload)) == 0);
+    HBI_CHECK(memcmp(hbi_file_map_data(m2), payload, sizeof(payload)) == 0);
+
+    hbi_file_map_close(m1);
+    hbi_file_map_close(m2);
+    HBI_CHECK_EQ_INT(hbi_path_remove(path), HBI_OK);
+}
+
 int main(void) {
     HBI_TEST_BEGIN("platform");
     HBI_RUN(test_identity);
@@ -271,5 +384,10 @@ int main(void) {
     HBI_RUN(test_event);
     HBI_RUN(test_files);
     HBI_RUN(test_os_error);
+    HBI_RUN(test_file_map_read_and_compare);
+    HBI_RUN(test_file_map_advise_modes);
+    HBI_RUN(test_file_map_missing_file);
+    HBI_RUN(test_file_map_empty_file);
+    HBI_RUN(test_file_map_double_map);
     return HBI_TEST_END();
 }
