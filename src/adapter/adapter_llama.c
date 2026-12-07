@@ -64,6 +64,7 @@ typedef struct llama_context {
     float rms_norm_eps;
     float rope_theta;
     bool tie_word_embeddings;
+    bool tied_embeddings;
 
     float *scratch_a;
     float *scratch_b;
@@ -243,6 +244,40 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
         ref_linear(ctx->scratch_b, k_w, ctx->attn_k, KH * HD, H);
         ref_linear(ctx->scratch_b, v_w, ctx->attn_v, KH * HD, H);
 
+        if (ctx->has_qkv_bias) {
+            const float *qb = (const float *)hbi_tensor_cdata(&lw->q_bias);
+            const float *kb = (const float *)hbi_tensor_cdata(&lw->k_bias);
+            const float *vb = (const float *)hbi_tensor_cdata(&lw->v_bias);
+            if (!qb || !kb || !vb) {
+                return HBI_ERR_SETF(HBI_ERR_STATE, 0,
+                                    "llama forward: layer %u missing QKV bias", layer);
+            }
+            for (uint32_t i = 0; i < QH * HD; i++) {
+                ctx->attn_q[i] += qb[i];
+            }
+            for (uint32_t i = 0; i < KH * HD; i++) {
+                ctx->attn_k[i] += kb[i];
+                ctx->attn_v[i] += vb[i];
+            }
+        }
+
+        if (ctx->has_qk_norm) {
+            const float *qn_w = (const float *)hbi_tensor_cdata(&lw->q_norm);
+            const float *kn_w = (const float *)hbi_tensor_cdata(&lw->k_norm);
+            if (!qn_w || !kn_w) {
+                return HBI_ERR_SETF(HBI_ERR_STATE, 0,
+                                    "llama forward: layer %u missing QK norm", layer);
+            }
+            for (uint32_t h = 0; h < QH; h++) {
+                ref_rmsnorm(ctx->attn_q + (size_t)h * HD, qn_w, ctx->attn_q + (size_t)h * HD, HD,
+                            eps);
+            }
+            for (uint32_t h = 0; h < KH; h++) {
+                ref_rmsnorm(ctx->attn_k + (size_t)h * HD, kn_w, ctx->attn_k + (size_t)h * HD, HD,
+                            eps);
+            }
+        }
+
         for (uint32_t h = 0; h < QH; h++) {
             ref_rope_head(ctx->attn_q + (size_t)h * HD, HD, pos, theta);
         }
@@ -284,7 +319,7 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
     ref_rmsnorm(ctx->scratch_a, final_norm_w, ctx->scratch_b, H, eps);
 
     const float *lm_head_w = (const float *)hbi_tensor_cdata(&ctx->lm_head);
-    if (!lm_head_w && ctx->tie_word_embeddings) {
+    if (!lm_head_w && (ctx->tied_embeddings || ctx->tie_word_embeddings)) {
         lm_head_w = emb_table;
     }
     if (!lm_head_w) {
@@ -789,6 +824,7 @@ static void free_bound_weights(llama_context *ctx) {
     }
     ctx->has_qkv_bias = false;
     ctx->has_qk_norm = false;
+    ctx->tied_embeddings = ctx->tie_word_embeddings;
     ctx->unknown_tensors_ignored = 0;
     ctx->stats.bound_borrowed_bytes = 0;
     ctx->stats.bound_owned_bytes = 0;
@@ -972,6 +1008,7 @@ static hbi_status llama_bind_weights(hbi_model_context *fctx, const hbi_load_ses
         return st;
     }
 
+    bool tied_embeddings = false;
     e = hbi_model_manifest_find(m, "lm_head.weight");
     if (e) {
         st = bind_one_tensor(ctx, s, e, &s_embed, &ctx->lm_head, &borrowed_bytes, &owned_bytes);
@@ -979,6 +1016,7 @@ static hbi_status llama_bind_weights(hbi_model_context *fctx, const hbi_load_ses
             free_bound_weights(ctx);
             return st;
         }
+        tied_embeddings = false;
     } else if (ctx->tie_word_embeddings) {
         st = hbi_tensor_wrap_readonly(&ctx->lm_head, HBI_DTYPE_FP32, &ctx->embed_tokens.shape,
                                       hbi_tensor_cdata(&ctx->embed_tokens),
@@ -987,6 +1025,7 @@ static hbi_status llama_bind_weights(hbi_model_context *fctx, const hbi_load_ses
             free_bound_weights(ctx);
             return st;
         }
+        tied_embeddings = true;
     } else {
         free_bound_weights(ctx);
         return HBI_ERR_SET(HBI_ERR_NOT_FOUND, 0, "llama bind_weights: missing 'lm_head.weight'");
@@ -1073,8 +1112,30 @@ static hbi_status llama_bind_weights(hbi_model_context *fctx, const hbi_load_ses
                            "llama bind_weights: inconsistent QK norm presence across layers");
     }
 
-    ctx->has_qkv_bias = (qkv_bias_layers == ctx->num_layers);
-    ctx->has_qk_norm = (qk_norm_layers == ctx->num_layers);
+    bool has_qkv_bias = (qkv_bias_layers == ctx->num_layers);
+    bool has_qk_norm = (qk_norm_layers == ctx->num_layers);
+
+    /* Cross-check config `attention_bias` (if present) against QKV bias tensor presence. */
+    const hbi_model_metadata *md = hbi_load_session_metadata(s);
+    if (md) {
+        bool cfg_attn_bias = false;
+        hbi_status bias_st = hbi_model_metadata_get_bool(md, "attention_bias", &cfg_attn_bias);
+        if (bias_st == HBI_OK && cfg_attn_bias != has_qkv_bias) {
+            free_bound_weights(ctx);
+            return HBI_ERR_SETF(
+                HBI_ERR_CORRUPT, 0,
+                "llama bind_weights: config attention_bias=%s mismatches tensor presence (qkv_bias=%s)",
+                cfg_attn_bias ? "true" : "false", has_qkv_bias ? "true" : "false");
+        }
+        if (bias_st != HBI_OK && bias_st != HBI_ERR_NOT_FOUND) {
+            free_bound_weights(ctx);
+            return bias_st;
+        }
+    }
+
+    ctx->has_qkv_bias = has_qkv_bias;
+    ctx->has_qk_norm = has_qk_norm;
+    ctx->tied_embeddings = tied_embeddings;
 
     uint32_t extra_count = 0;
     uint32_t total_manifest = hbi_model_manifest_count(m);
@@ -1334,4 +1395,19 @@ const float *hbi_adapter_llama_layer_kv_k(const hbi_model_context *fctx, uint32_
 
 const float *hbi_adapter_llama_layer_kv_v(const hbi_model_context *fctx, uint32_t layer) {
     return layer_kv_ptr(fctx, layer, true);
+}
+
+hbi_status hbi_adapter_llama_get_flags(const hbi_model_context *fctx,
+                                       hbi_llama_feature_flags *out) {
+    if (!fctx || !out) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "llama get_flags: NULL arg");
+    }
+    const llama_context *ctx = (const llama_context *)fctx->private_data;
+    if (!ctx || !ctx->initialized) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama get_flags: context not initialized");
+    }
+    out->has_qkv_bias = ctx->has_qkv_bias;
+    out->has_qk_norm = ctx->has_qk_norm;
+    out->tied_embeddings = ctx->tied_embeddings;
+    return HBI_OK;
 }

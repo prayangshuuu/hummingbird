@@ -163,14 +163,24 @@ def forward_token(
         k_flat = linear(h, weights[f"{prefix}.self_attn.k_proj.weight"], num_kv_heads * head_dim, hidden_size)
         v_flat = linear(h, weights[f"{prefix}.self_attn.v_proj.weight"], num_kv_heads * head_dim, hidden_size)
 
-        q_heads = [
-            apply_rope_rotate_half(q_flat[hd * head_dim : (hd + 1) * head_dim], pos, head_dim, theta)
-            for hd in range(num_heads)
-        ]
-        k_heads = [
-            apply_rope_rotate_half(k_flat[kh * head_dim : (kh + 1) * head_dim], pos, head_dim, theta)
-            for kh in range(num_kv_heads)
-        ]
+        if f"{prefix}.self_attn.q_proj.bias" in weights:
+            qb = weights[f"{prefix}.self_attn.q_proj.bias"]
+            kb = weights[f"{prefix}.self_attn.k_proj.bias"]
+            vb = weights[f"{prefix}.self_attn.v_proj.bias"]
+            q_flat = [q_flat[i] + qb[i] for i in range(num_heads * head_dim)]
+            k_flat = [k_flat[i] + kb[i] for i in range(num_kv_heads * head_dim)]
+            v_flat = [v_flat[i] + vb[i] for i in range(num_kv_heads * head_dim)]
+
+        q_heads = [q_flat[hd * head_dim : (hd + 1) * head_dim] for hd in range(num_heads)]
+        k_heads = [k_flat[kh * head_dim : (kh + 1) * head_dim] for kh in range(num_kv_heads)]
+        if f"{prefix}.self_attn.q_norm.weight" in weights:
+            qn_w = weights[f"{prefix}.self_attn.q_norm.weight"]
+            kn_w = weights[f"{prefix}.self_attn.k_norm.weight"]
+            q_heads = [rmsnorm(vec, qn_w, eps) for vec in q_heads]
+            k_heads = [rmsnorm(vec, kn_w, eps) for vec in k_heads]
+
+        q_heads = [apply_rope_rotate_half(vec, pos, head_dim, theta) for vec in q_heads]
+        k_heads = [apply_rope_rotate_half(vec, pos, head_dim, theta) for vec in k_heads]
         v_heads = [v_flat[kh * head_dim : (kh + 1) * head_dim] for kh in range(num_kv_heads)]
 
         k_cache_layer, v_cache_layer = kv_cache[layer_idx]
@@ -208,7 +218,8 @@ def forward_token(
         x = [residual[i] + down[i] for i in range(hidden_size)]
 
     x_final = rmsnorm(x, weights["model.norm.weight"], eps)
-    return linear(x_final, weights["lm_head.weight"], vocab_size, hidden_size)
+    lm_head = weights.get("lm_head.weight", weights["model.embed_tokens.weight"])
+    return linear(x_final, lm_head, vocab_size, hidden_size)
 
 
 def build_safetensors_bytes(
@@ -233,28 +244,38 @@ def build_safetensors_bytes(
     return struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(data_chunks)
 
 
-def generate_fixture_bytes(dtype: str, seed: int, shards: int = 1) -> dict[str, bytes]:
+def generate_fixture_bytes(
+    dtype: str, seed: int, shards: int = 1, arch: str = "llama", tie: bool = False
+) -> dict[str, bytes]:
     if shards < 1:
         raise ValueError("--shards must be >= 1")
+    hf_class = {
+        "llama": "LlamaForCausalLM",
+        "qwen2": "Qwen2ForCausalLM",
+        "qwen3": "Qwen3ForCausalLM",
+    }[arch]
+    head_dim = 32 if arch == "qwen3" else 16
+    attention_bias = arch == "qwen2"
+
     cfg = {
-        "architectures": ["LlamaForCausalLM"],
-        "attention_bias": False,
+        "architectures": [hf_class],
+        "attention_bias": attention_bias,
         "bos_token_id": 1,
         "eos_token_id": 2,
-        "head_dim": 16,
+        "head_dim": head_dim,
         "hidden_act": "silu",
         "hidden_size": 64,
         "initializer_range": 0.02,
         "intermediate_size": 128,
         "max_position_embeddings": 128,
         "mlp_bias": False,
-        "model_type": "llama",
+        "model_type": arch,
         "num_attention_heads": 4,
         "num_hidden_layers": 2,
         "num_key_value_heads": 2,
         "rms_norm_eps": 1e-5,
         "rope_theta": 10000.0,
-        "tie_word_embeddings": False,
+        "tie_word_embeddings": tie,
         "torch_dtype": hf_torch_dtype_str(dtype),
         "vocab_size": 256,
     }
@@ -285,12 +306,24 @@ def generate_fixture_bytes(dtype: str, seed: int, shards: int = 1) -> dict[str, 
                 (f"{p}.mlp.down_proj.weight", [h, inter]),
             ]
         )
-    tensor_specs.extend(
-        [
-            ("model.norm.weight", [h]),
-            ("lm_head.weight", [vocab, h]),
-        ]
-    )
+        if arch == "qwen2":
+            tensor_specs.extend(
+                [
+                    (f"{p}.self_attn.q_proj.bias", [n_heads * hd]),
+                    (f"{p}.self_attn.k_proj.bias", [n_kv * hd]),
+                    (f"{p}.self_attn.v_proj.bias", [n_kv * hd]),
+                ]
+            )
+        elif arch == "qwen3":
+            tensor_specs.extend(
+                [
+                    (f"{p}.self_attn.q_norm.weight", [hd]),
+                    (f"{p}.self_attn.k_norm.weight", [hd]),
+                ]
+            )
+    tensor_specs.append(("model.norm.weight", [h]))
+    if not tie:
+        tensor_specs.append(("lm_head.weight", [vocab, h]))
 
     st_dtype = safetensors_dtype_str(dtype)
     meta = {
@@ -374,7 +407,7 @@ def generate_fixture_bytes(dtype: str, seed: int, shards: int = 1) -> dict[str, 
         )
 
     expected_obj = {
-        "architecture": "llama",
+        "architecture": arch,
         "dtype": dtype,
         "seed": seed,
         "rope_style": "hf_rotate_half",
@@ -400,10 +433,12 @@ def main() -> int:
     parser.add_argument("--dtype", choices=["f32", "bf16", "f16"], default="f32", help="Weight dtype.")
     parser.add_argument("--seed", type=int, default=42, help="SplitMix64 PRNG seed.")
     parser.add_argument("--shards", type=int, default=1, help="Number of safetensors shards.")
+    parser.add_argument("--arch", choices=["llama", "qwen2", "qwen3"], default="llama", help="Architecture variant.")
+    parser.add_argument("--tie", action="store_true", help="Tie word embeddings and omit lm_head.weight.")
     parser.add_argument("--check", action="store_true", help="Compare generated bytes against committed files.")
     args = parser.parse_args()
 
-    files = generate_fixture_bytes(args.dtype, args.seed, args.shards)
+    files = generate_fixture_bytes(args.dtype, args.seed, args.shards, args.arch, args.tie)
 
     if args.check:
         ok = True

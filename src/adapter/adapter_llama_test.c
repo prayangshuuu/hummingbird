@@ -291,11 +291,10 @@ static void test_bind_weights_tiny_llama_bf16(void) {
 }
 
 static void write_synthetic_safetensors(const char *path, const char *arch, const char *q_shape,
-                                        const char *norm_dtype, int include_lm_head,
+                                        const char *norm_dtype, const char *attn_bias_meta,
+                                        int include_qkv_bias, int include_lm_head,
                                         int include_v_proj, int include_extra, int bad_dtype_k) {
-    /* Tiny 1-layer dims: H=4, QH=2, KH=2, HD=2, IS=8, V=6.
-     * Pad header slightly (1 space) not needed, safetensors data starts after header.
-     * Keep byte offsets 64-byte aligned where needed or tightly packed >= needed. */
+    /* Tiny 1-layer dims: H=4, QH=2, KH=2, HD=2, IS=8, V=6. */
     char json[4096];
     size_t pos = 0;
     size_t off = 0;
@@ -306,8 +305,10 @@ static void write_synthetic_safetensors(const char *path, const char *arch, cons
         "\"intermediate_size\":\"8\",\"num_attention_heads\":\"2\","
         "\"num_key_value_heads\":\"2\",\"num_hidden_layers\":\"1\","
         "\"vocab_size\":\"6\",\"max_position_embeddings\":\"16\","
-        "\"tie_word_embeddings\":\"%s\"}",
-        arch, include_lm_head ? "false" : "true");
+        "\"tie_word_embeddings\":\"%s\"%s%s%s}",
+        arch, include_lm_head ? "false" : "true",
+        attn_bias_meta ? ",\"attention_bias\":\"" : "", attn_bias_meta ? attn_bias_meta : "",
+        attn_bias_meta ? "\"" : "");
 
     struct {
         const char *name;
@@ -327,6 +328,9 @@ static void write_synthetic_safetensors(const char *path, const char *arch, cons
          bad_dtype_k ? 16u : 64u, 1},
         {"model.layers.0.self_attn.v_proj.weight", "F32", "[4,4]", 64, include_v_proj},
         {"model.layers.0.self_attn.o_proj.weight", "F32", "[4,4]", 64, 1},
+        {"model.layers.0.self_attn.q_proj.bias", "F32", "[4]", 16, include_qkv_bias},
+        {"model.layers.0.self_attn.k_proj.bias", "F32", "[4]", 16, include_qkv_bias},
+        {"model.layers.0.self_attn.v_proj.bias", "F32", "[4]", 16, include_qkv_bias},
         {"model.layers.0.mlp.gate_proj.weight", "F32", "[8,4]", 128, 1},
         {"model.layers.0.mlp.up_proj.weight", "F32", "[8,4]", 128, 1},
         {"model.layers.0.mlp.down_proj.weight", "F32", "[4,8]", 128, 1},
@@ -406,7 +410,7 @@ static void test_bind_weights_errors_and_tied_embeddings(void) {
     char ebuf[512];
 
     /* 1. Tied embeddings + BF16 norm + extra unknown tensor -> succeeds cleanly. */
-    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "BF16", 0, 1, 1, 0);
+    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "BF16", NULL, 0, 0, 1, 1, 0);
     setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
     HBI_CHECK_EQ_INT(adapter->register_tensors(adapter, hbi_load_session_manifest(session), &desc),
                      HBI_OK);
@@ -421,7 +425,7 @@ static void test_bind_weights_errors_and_tied_embeddings(void) {
     hbi_model_load_session_destroy(session);
 
     /* 2. Shape mismatch (q_proj [2,4] instead of [4,4]) -> HBI_ERR_CORRUPT with both shapes. */
-    write_synthetic_safetensors(tmp_path, "llama", "[2,4]", "BF16", 1, 1, 0, 0);
+    write_synthetic_safetensors(tmp_path, "llama", "[2,4]", "BF16", NULL, 0, 1, 1, 0, 0);
     setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
     HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_ERR_CORRUPT);
     hbi_error_format(ebuf, sizeof(ebuf));
@@ -431,7 +435,7 @@ static void test_bind_weights_errors_and_tied_embeddings(void) {
     hbi_model_load_session_destroy(session);
 
     /* 3. Missing required tensor (v_proj absent) -> HBI_ERR_NOT_FOUND naming it. */
-    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "BF16", 1, 0, 0, 0);
+    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "BF16", NULL, 0, 1, 0, 0, 0);
     setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
     HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_ERR_NOT_FOUND);
     hbi_error_format(ebuf, sizeof(ebuf));
@@ -440,7 +444,7 @@ static void test_bind_weights_errors_and_tied_embeddings(void) {
     hbi_model_load_session_destroy(session);
 
     /* 4. Missing lm_head when tie_word_embeddings=false -> HBI_ERR_NOT_FOUND. */
-    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "F32", 0, 1, 0, 0);
+    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "F32", NULL, 0, 0, 1, 0, 0);
     setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
     desc.tie_word_embeddings = false;
     adapter->destroy_context(adapter, ctx);
@@ -449,14 +453,64 @@ static void test_bind_weights_errors_and_tied_embeddings(void) {
     adapter->destroy_context(adapter, ctx);
     hbi_model_load_session_destroy(session);
 
-    /* 5. Unsupported dtype (I32) -> HBI_ERR_UNSUPPORTED without leaking owned BF16 norm. */
-    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "BF16", 1, 1, 0, 1);
+    /* 5. Unsupported dtype (I8) -> HBI_ERR_UNSUPPORTED without leaking owned BF16 norm. */
+    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "BF16", NULL, 0, 1, 1, 0, 1);
     setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
     HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_ERR_UNSUPPORTED);
     adapter->destroy_context(adapter, ctx);
     hbi_model_load_session_destroy(session);
 
+    /* 6. attention_bias config vs tensor presence mismatch -> HBI_ERR_CORRUPT. */
+    write_synthetic_safetensors(tmp_path, "qwen2", "[4,4]", "F32", "true", 0, 1, 1, 0, 0);
+    setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
+    HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_ERR_CORRUPT);
+    hbi_error_format(ebuf, sizeof(ebuf));
+    HBI_CHECK(strstr(ebuf, "attention_bias") != NULL);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+
+    write_synthetic_safetensors(tmp_path, "qwen2", "[4,4]", "F32", "false", 1, 1, 1, 0, 0);
+    setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
+    HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_ERR_CORRUPT);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+
     remove(tmp_path);
+    hbi_adapter_registry_clear();
+    hbi_format_handler_registry_clear();
+}
+
+static void test_qwen_flags_and_geometry(void) {
+    hbi_load_session *session = NULL;
+    const hbi_model_adapter *adapter = NULL;
+    hbi_model_context *ctx = NULL;
+    hbi_llama_feature_flags flags;
+
+    init_and_bind_dir("tests/fixtures/tiny_llama", &session, &adapter, &ctx);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_get_flags(ctx, &flags), HBI_OK);
+    HBI_CHECK(!flags.has_qkv_bias);
+    HBI_CHECK(!flags.has_qk_norm);
+    HBI_CHECK(!flags.tied_embeddings);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+
+    init_and_bind_dir("tests/fixtures/tiny_qwen2", &session, &adapter, &ctx);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_get_flags(ctx, &flags), HBI_OK);
+    HBI_CHECK(flags.has_qkv_bias);
+    HBI_CHECK(!flags.has_qk_norm);
+    HBI_CHECK(flags.tied_embeddings);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+
+    init_and_bind_dir("tests/fixtures/tiny_qwen3", &session, &adapter, &ctx);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_get_flags(ctx, &flags), HBI_OK);
+    HBI_CHECK(!flags.has_qkv_bias);
+    HBI_CHECK(flags.has_qk_norm);
+    HBI_CHECK(!flags.tied_embeddings);
+    HBI_CHECK_EQ_INT(ctx->descriptor.head_dim, 32);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+
     hbi_adapter_registry_clear();
     hbi_format_handler_registry_clear();
 }
@@ -543,5 +597,6 @@ int main(void) {
     HBI_RUN(test_bind_weights_tiny_llama_bf16);
     HBI_RUN(test_bind_weights_errors_and_tied_embeddings);
     HBI_RUN(test_per_layer_kv_isolation_and_bounds);
+    HBI_RUN(test_qwen_flags_and_geometry);
     return HBI_TEST_END();
 }

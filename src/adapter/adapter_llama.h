@@ -34,6 +34,16 @@ const hbi_tensor *hbi_adapter_llama_get_weight(const hbi_model_context *fctx, co
 const float *hbi_adapter_llama_layer_kv_k(const hbi_model_context *fctx, uint32_t layer);
 const float *hbi_adapter_llama_layer_kv_v(const hbi_model_context *fctx, uint32_t layer);
 
+/* Derived model feature flags recorded during weight binding. */
+typedef struct hbi_llama_feature_flags {
+    bool has_qkv_bias;
+    bool has_qk_norm;
+    bool tied_embeddings;
+} hbi_llama_feature_flags;
+
+hbi_status hbi_adapter_llama_get_flags(const hbi_model_context *fctx,
+                                       hbi_llama_feature_flags *out);
+
 #ifdef __cplusplus
 }
 #endif
