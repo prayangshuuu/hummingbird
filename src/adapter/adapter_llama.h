@@ -20,9 +20,15 @@ hbi_status hbi_adapter_llama_register(void);
 /* Direct access to the primary "llama" adapter vtable. */
 const hbi_model_adapter *hbi_adapter_llama_get(void);
 
-/* Bind a single pre-loaded fp32 tensor buffer by HF tensor name (test helper). */
+/* Bind a single pre-loaded fp32 tensor buffer by HF tensor name (test helper).
+ * Caller retains ownership of `data`, which must outlive `fctx`.
+ * Similarly, any `hbi_load_session` passed to `adapter->bind_weights(fctx, s)`
+ * must outlive `fctx` because F32 tensors borrow zero-copy mapped pointers. */
 hbi_status hbi_adapter_llama_bind_weight_raw(hbi_model_context *fctx, const char *name,
                                              const void *data, const hbi_shape *shape);
+
+/* Inspect a bound weight tensor by HF tensor name (NULL if unbound/not found). */
+const hbi_tensor *hbi_adapter_llama_get_weight(const hbi_model_context *fctx, const char *name);
 
 #ifdef __cplusplus
 }

@@ -203,6 +203,8 @@ typedef struct hbi_model_statistics {
     uint64_t adapter_memory_bytes; /* adapter-private memory footprint */
     uint32_t graph_nodes;          /* nodes added to the execution graph */
     uint32_t graph_values;         /* values (edges) in the execution graph */
+    uint64_t bound_borrowed_bytes; /* zero-copy weight bytes borrowed from load session */
+    uint64_t bound_owned_bytes;    /* owned weight bytes decoded/copied into context */
 } hbi_model_statistics;
 
 /* ── Model adapter vtable ───────────────────────────────────────────────── */
@@ -260,6 +262,7 @@ typedef struct hbi_model_adapter {
 
     /* Optional direct-forward API (M1+):
      *   - bind_weights: bind model weights from a completed load session into `ctx`.
+     *     Borrowed pointers alias mapped file memory in `s`, so `s` MUST outlive `ctx`.
      *   - forward: process `tokens[0..n_tokens-1]` in order starting at KV position
      *     `start_pos`, append their K/V states to the KV cache, and write the last
      *     token's logits[vocab_size] to `logits_out`.

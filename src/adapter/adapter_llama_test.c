@@ -5,10 +5,14 @@
 #include "hbi_test.h"
 #include "memory/memory.h"
 #include "model/model.h"
+#include "quant/quant.h"
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+hbi_status hbi_format_safetensors_register(void);
 
 static float *allocate_weight(hbi_allocator *alloc, size_t count) {
     float *ptr = hbi_alloc(alloc, count * sizeof(float), 64, HBI_MEM_GENERAL);
@@ -184,10 +188,286 @@ static void test_llama_forward_reference(void) {
     hbi_adapter_registry_clear();
 }
 
+static void init_and_bind_dir(const char *path, hbi_load_session **out_session,
+                              const hbi_model_adapter **out_adapter,
+                              hbi_model_context **out_ctx) {
+    hbi_format_handler_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_format_safetensors_register(), HBI_OK);
+    hbi_adapter_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_register(), HBI_OK);
+
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_load_options opts = {.model_path = path, .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
+    hbi_load_session *session = NULL;
+    HBI_CHECK_EQ_INT(hbi_model_load(&opts, alloc, &session), HBI_OK);
+
+    const hbi_model_adapter *adapter = NULL;
+    HBI_CHECK_EQ_INT(hbi_adapter_resolve(session, &adapter), HBI_OK);
+    HBI_CHECK(adapter != NULL);
+
+    hbi_model_descriptor desc;
+    hbi_model_statistics init_stats;
+    HBI_CHECK_EQ_INT(hbi_adapter_init_model(adapter, session, alloc, &desc, &init_stats), HBI_OK);
+
+    hbi_model_context *ctx = NULL;
+    HBI_CHECK_EQ_INT(adapter->create_context(adapter, &desc, alloc, &ctx), HBI_OK);
+    HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_OK);
+
+    *out_session = session;
+    *out_adapter = adapter;
+    *out_ctx = ctx;
+}
+
+static void test_bind_weights_tiny_llama_f32(void) {
+    hbi_load_session *session = NULL;
+    const hbi_model_adapter *adapter = NULL;
+    hbi_model_context *ctx = NULL;
+    init_and_bind_dir("tests/fixtures/tiny_llama", &session, &adapter, &ctx);
+
+    HBI_CHECK(ctx->stats.bound_borrowed_bytes > 0);
+    HBI_CHECK_EQ_INT((int)ctx->stats.bound_owned_bytes, 0);
+
+    const hbi_tensor *t_embed = hbi_adapter_llama_get_weight(ctx, "model.embed_tokens.weight");
+    const hbi_tensor *t_head = hbi_adapter_llama_get_weight(ctx, "lm_head.weight");
+    const hbi_tensor *t_q0 =
+        hbi_adapter_llama_get_weight(ctx, "model.layers.0.self_attn.q_proj.weight");
+    HBI_CHECK(t_embed != NULL);
+    HBI_CHECK(t_head != NULL);
+    HBI_CHECK(t_q0 != NULL);
+    HBI_CHECK_EQ_INT(t_embed->dtype, HBI_DTYPE_FP32);
+    HBI_CHECK_EQ_INT(t_embed->ownership, HBI_TENSOR_BORROWED);
+
+    const hbi_model_manifest *m = hbi_load_session_manifest(session);
+    const hbi_tensor_entry *e_embed = hbi_model_manifest_find(m, "model.embed_tokens.weight");
+    HBI_CHECK(e_embed != NULL);
+    const void *raw_ptr = NULL;
+    HBI_CHECK_EQ_INT(hbi_load_session_tensor_data(session, e_embed, &raw_ptr), HBI_OK);
+    HBI_CHECK(hbi_tensor_cdata(t_embed) == raw_ptr);
+    HBI_CHECK(hbi_tensor_cdata(t_head) != hbi_tensor_cdata(t_embed));
+
+    const float *bound_vals = (const float *)hbi_tensor_cdata(t_embed);
+    float raw_val = 0.0f;
+    memcpy(&raw_val, raw_ptr, sizeof(float));
+    HBI_CHECK(bound_vals[0] == raw_val);
+
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+    hbi_adapter_registry_clear();
+    hbi_format_handler_registry_clear();
+}
+
+static void test_bind_weights_tiny_llama_bf16(void) {
+    hbi_load_session *session = NULL;
+    const hbi_model_adapter *adapter = NULL;
+    hbi_model_context *ctx = NULL;
+    init_and_bind_dir("tests/fixtures/tiny_llama_bf16", &session, &adapter, &ctx);
+
+    HBI_CHECK_EQ_INT((int)ctx->stats.bound_borrowed_bytes, 0);
+    HBI_CHECK(ctx->stats.bound_owned_bytes > 0);
+
+    const hbi_tensor *t_embed = hbi_adapter_llama_get_weight(ctx, "model.embed_tokens.weight");
+    HBI_CHECK(t_embed != NULL);
+    HBI_CHECK_EQ_INT(t_embed->dtype, HBI_DTYPE_FP32);
+    HBI_CHECK_EQ_INT(t_embed->ownership, HBI_TENSOR_OWNED);
+
+    const hbi_model_manifest *m = hbi_load_session_manifest(session);
+    const hbi_tensor_entry *e_embed = hbi_model_manifest_find(m, "model.embed_tokens.weight");
+    HBI_CHECK(e_embed != NULL);
+    const void *raw_ptr = NULL;
+    HBI_CHECK_EQ_INT(hbi_load_session_tensor_data(session, e_embed, &raw_ptr), HBI_OK);
+
+    float expected[16];
+    HBI_CHECK_EQ_INT(hbi_quant_dequantize_to_fp32(HBI_DTYPE_BF16, raw_ptr, 16, NULL, expected),
+                     HBI_OK);
+    const float *actual = (const float *)hbi_tensor_cdata(t_embed);
+    for (int i = 0; i < 16; i++) {
+        HBI_CHECK(fabsf(actual[i] - expected[i]) == 0.0f);
+    }
+
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+    hbi_adapter_registry_clear();
+    hbi_format_handler_registry_clear();
+}
+
+static void write_synthetic_safetensors(const char *path, const char *arch, const char *q_shape,
+                                        const char *norm_dtype, int include_lm_head,
+                                        int include_v_proj, int include_extra, int bad_dtype_k) {
+    /* Tiny 1-layer dims: H=4, QH=2, KH=2, HD=2, IS=8, V=6.
+     * Pad header slightly (1 space) not needed, safetensors data starts after header.
+     * Keep byte offsets 64-byte aligned where needed or tightly packed >= needed. */
+    char json[4096];
+    size_t pos = 0;
+    size_t off = 0;
+
+    pos += (size_t)snprintf(
+        json + pos, sizeof(json) - pos,
+        "{\"__metadata__\":{\"architecture\":\"%s\",\"hidden_size\":\"4\","
+        "\"intermediate_size\":\"8\",\"num_attention_heads\":\"2\","
+        "\"num_key_value_heads\":\"2\",\"num_hidden_layers\":\"1\","
+        "\"vocab_size\":\"6\",\"max_position_embeddings\":\"16\","
+        "\"tie_word_embeddings\":\"%s\"}",
+        arch, include_lm_head ? "false" : "true");
+
+    struct {
+        const char *name;
+        const char *dtype;
+        const char *shape;
+        size_t nbytes;
+        int enabled;
+    } specs[] = {
+        {"model.embed_tokens.weight", "F32", "[6,4]", 96, 1},
+        {"model.norm.weight", norm_dtype, "[4]", strcmp(norm_dtype, "BF16") == 0 ? 8u : 16u, 1},
+        {"lm_head.weight", "F32", "[6,4]", 96, include_lm_head},
+        {"model.layers.0.input_layernorm.weight", "F32", "[4]", 16, 1},
+        {"model.layers.0.post_attention_layernorm.weight", "F32", "[4]", 16, 1},
+        {"model.layers.0.self_attn.q_proj.weight", "F32", q_shape,
+         strcmp(q_shape, "[2,4]") == 0 ? 32u : 64u, 1},
+        {"model.layers.0.self_attn.k_proj.weight", bad_dtype_k ? "I8" : "F32", "[4,4]",
+         bad_dtype_k ? 16u : 64u, 1},
+        {"model.layers.0.self_attn.v_proj.weight", "F32", "[4,4]", 64, include_v_proj},
+        {"model.layers.0.self_attn.o_proj.weight", "F32", "[4,4]", 64, 1},
+        {"model.layers.0.mlp.gate_proj.weight", "F32", "[8,4]", 128, 1},
+        {"model.layers.0.mlp.up_proj.weight", "F32", "[8,4]", 128, 1},
+        {"model.layers.0.mlp.down_proj.weight", "F32", "[4,8]", 128, 1},
+        {"model.layers.0.self_attn.rotary_emb.inv_freq", "F32", "[1]", 4, include_extra},
+    };
+
+    for (size_t i = 0; i < HB_ARRAY_LEN(specs); i++) {
+        if (!specs[i].enabled) {
+            continue;
+        }
+        size_t start = (off + 7u) & ~7u;
+        size_t end = start + specs[i].nbytes;
+        pos += (size_t)snprintf(
+            json + pos, sizeof(json) - pos,
+            ",\"%s\":{\"dtype\":\"%s\",\"shape\":%s,\"data_offsets\":[%zu,%zu]}", specs[i].name,
+            specs[i].dtype, specs[i].shape, start, end);
+        off = end;
+    }
+    pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "}");
+
+    /* Pad header with spaces so (8 + hlen) is divisible by 8 (ensuring 4/8B data alignment). */
+    while (pos % 8u != 0u) {
+        json[pos++] = ' ';
+    }
+    json[pos] = '\0';
+
+    FILE *f = fopen(path, "wb");
+    HBI_CHECK(f != NULL);
+    uint64_t hlen = (uint64_t)pos;
+    uint8_t lenbuf[8];
+    for (int i = 0; i < 8; i++) {
+        lenbuf[i] = (uint8_t)((hlen >> (8 * i)) & 0xFFu);
+    }
+    HBI_CHECK(fwrite(lenbuf, 1, 8, f) == 8);
+    HBI_CHECK(fwrite(json, 1, pos, f) == pos);
+    uint8_t *zeros = calloc(1, off + 8u);
+    HBI_CHECK(zeros != NULL);
+    HBI_CHECK(fwrite(zeros, 1, off, f) == off);
+    free(zeros);
+    fclose(f);
+}
+
+static void setup_ctx_from_file(const char *path, hbi_load_session **out_session,
+                                const hbi_model_adapter **out_adapter,
+                                hbi_model_context **out_ctx, hbi_model_descriptor *out_desc) {
+    hbi_format_handler_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_format_safetensors_register(), HBI_OK);
+    hbi_adapter_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_register(), HBI_OK);
+
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_load_options opts = {.model_path = path, .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
+    hbi_load_session *session = NULL;
+    HBI_CHECK_EQ_INT(hbi_model_load(&opts, alloc, &session), HBI_OK);
+
+    const hbi_model_adapter *adapter = NULL;
+    HBI_CHECK_EQ_INT(hbi_adapter_resolve(session, &adapter), HBI_OK);
+
+    const hbi_model_metadata *md = hbi_load_session_metadata(session);
+    HBI_CHECK_EQ_INT(adapter->validate_metadata(adapter, md), HBI_OK);
+    HBI_CHECK_EQ_INT(adapter->build_descriptor(adapter, md, out_desc), HBI_OK);
+
+    hbi_model_context *ctx = NULL;
+    HBI_CHECK_EQ_INT(adapter->create_context(adapter, out_desc, alloc, &ctx), HBI_OK);
+
+    *out_session = session;
+    *out_adapter = adapter;
+    *out_ctx = ctx;
+}
+
+static void test_bind_weights_errors_and_tied_embeddings(void) {
+    const char *tmp_path = HB_TEST_TMP_DIR "/llama_bind_tmp.safetensors";
+    hbi_load_session *session = NULL;
+    const hbi_model_adapter *adapter = NULL;
+    hbi_model_context *ctx = NULL;
+    hbi_model_descriptor desc;
+    char ebuf[512];
+
+    /* 1. Tied embeddings + BF16 norm + extra unknown tensor -> succeeds cleanly. */
+    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "BF16", 0, 1, 1, 0);
+    setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
+    HBI_CHECK_EQ_INT(adapter->register_tensors(adapter, hbi_load_session_manifest(session), &desc),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_OK);
+    const hbi_tensor *t_emb = hbi_adapter_llama_get_weight(ctx, "model.embed_tokens.weight");
+    const hbi_tensor *t_head = hbi_adapter_llama_get_weight(ctx, "lm_head.weight");
+    HBI_CHECK(t_emb != NULL && t_head != NULL);
+    HBI_CHECK(hbi_tensor_cdata(t_head) == hbi_tensor_cdata(t_emb));
+    HBI_CHECK(ctx->stats.bound_borrowed_bytes > 0);
+    HBI_CHECK(ctx->stats.bound_owned_bytes == 4u * sizeof(float));
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+
+    /* 2. Shape mismatch (q_proj [2,4] instead of [4,4]) -> HBI_ERR_CORRUPT with both shapes. */
+    write_synthetic_safetensors(tmp_path, "llama", "[2,4]", "BF16", 1, 1, 0, 0);
+    setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
+    HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_ERR_CORRUPT);
+    hbi_error_format(ebuf, sizeof(ebuf));
+    HBI_CHECK(strstr(ebuf, "[4,4]") != NULL);
+    HBI_CHECK(strstr(ebuf, "[2,4]") != NULL);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+
+    /* 3. Missing required tensor (v_proj absent) -> HBI_ERR_NOT_FOUND naming it. */
+    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "BF16", 1, 0, 0, 0);
+    setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
+    HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_ERR_NOT_FOUND);
+    hbi_error_format(ebuf, sizeof(ebuf));
+    HBI_CHECK(strstr(ebuf, "v_proj.weight") != NULL);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+
+    /* 4. Missing lm_head when tie_word_embeddings=false -> HBI_ERR_NOT_FOUND. */
+    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "F32", 0, 1, 0, 0);
+    setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
+    desc.tie_word_embeddings = false;
+    adapter->destroy_context(adapter, ctx);
+    HBI_CHECK_EQ_INT(adapter->create_context(adapter, &desc, hbi_allocator_system(), &ctx), HBI_OK);
+    HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_ERR_NOT_FOUND);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+
+    /* 5. Unsupported dtype (I32) -> HBI_ERR_UNSUPPORTED without leaking owned BF16 norm. */
+    write_synthetic_safetensors(tmp_path, "llama", "[4,4]", "BF16", 1, 1, 0, 1);
+    setup_ctx_from_file(tmp_path, &session, &adapter, &ctx, &desc);
+    HBI_CHECK_EQ_INT(adapter->bind_weights(ctx, session), HBI_ERR_UNSUPPORTED);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+
+    remove(tmp_path);
+    hbi_adapter_registry_clear();
+    hbi_format_handler_registry_clear();
+}
+
 int main(void) {
     HBI_TEST_BEGIN("adapter_llama");
     HBI_CHECK_EQ_INT(hb_backend_cpu_register(), HBI_OK);
     HBI_RUN(test_llama_aliases_and_descriptor);
     HBI_RUN(test_llama_forward_reference);
+    HBI_RUN(test_bind_weights_tiny_llama_f32);
+    HBI_RUN(test_bind_weights_tiny_llama_bf16);
+    HBI_RUN(test_bind_weights_errors_and_tied_embeddings);
     return HBI_TEST_END();
 }
