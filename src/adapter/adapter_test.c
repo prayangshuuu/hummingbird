@@ -481,8 +481,7 @@ static int test_vtable_validation(void) {
     /* Adapter with no name. */
     hbi_model_adapter no_name;
     memset(&no_name, 0, sizeof(no_name));
-    no_name.init =
-        (hbi_status(*)(const hbi_model_adapter *, const hbi_load_session *, hbi_allocator *))0x1;
+    no_name.init = hbi_adapter_mock_get()->init;
     /* All other fields NULL. */
     st = hbi_adapter_register(&no_name);
     ASSERT(st == HBI_ERR_INVALID_ARG, "nameless adapter rejected");
@@ -513,7 +512,7 @@ static void concurrent_registration_worker(void *arg) {
     for (int i = 0; i < ADAPTERS_PER_THREAD; i++) {
         int idx = start_idx + i;
         g_concurrent_adapters[idx] = *mock;
-        sprintf(g_concurrent_names[idx], "concurrent_%d", idx);
+        snprintf(g_concurrent_names[idx], sizeof(g_concurrent_names[idx]), "concurrent_%d", idx);
         g_concurrent_adapters[idx].name = g_concurrent_names[idx];
 
         hbi_adapter_register(&g_concurrent_adapters[idx]);

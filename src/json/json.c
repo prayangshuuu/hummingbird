@@ -628,13 +628,13 @@ hbi_status hbi_json_as_int(const hbi_json_value *v, int64_t *out) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "json_as_int: not a number / NULL out");
     }
     double d = v->u.number;
-    /* Reject non-integral and out-of-range values. 2^63 as double is exactly
-     * representable; compare against it to bound the range safely. */
+    /* Reject out-of-range (and NaN) values before casting to int64_t to avoid UB.
+     * 2^63 as double is exactly representable; bound to [-2^63, 2^63). */
+    if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0)) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "json_as_int: %g out of int64 range", d);
+    }
     if (d != (double)(int64_t)d) {
         return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "json_as_int: %g is not integral", d);
-    }
-    if (d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
-        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "json_as_int: %g out of int64 range", d);
     }
     *out = (int64_t)d;
     return HBI_OK;

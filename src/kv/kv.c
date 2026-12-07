@@ -208,6 +208,15 @@ hbi_status hbi_kv_context_reset(hbi_kv_manager *manager, hbi_context_handle *han
     return HBI_OK;
 }
 
+static void copy_page_tensor_prefix(const hbi_tensor *src, hbi_tensor *dst, uint32_t num_tokens) {
+    hbi_tensor src_slice = {0};
+    hbi_tensor dst_slice = {0};
+    if (hbi_tensor_slice(src, 0, 0, (int64_t)num_tokens, &src_slice) == HBI_OK &&
+        hbi_tensor_slice(dst, 0, 0, (int64_t)num_tokens, &dst_slice) == HBI_OK) {
+        hbi_tensor_copy_into(&src_slice, &dst_slice);
+    }
+}
+
 hbi_status hbi_kv_context_clone(hbi_kv_manager *manager, const hbi_context_handle *src,
                                 hbi_context_handle **out_handle) {
     if (!manager || !src || !out_handle) {
@@ -225,16 +234,10 @@ hbi_status hbi_kv_context_clone(hbi_kv_manager *manager, const hbi_context_handl
     for (uint32_t i = 0; i < src->state.num_pages; ++i) {
         dst->pages[i].num_tokens = src->pages[i].num_tokens;
         if (src->pages[i].num_tokens > 0) {
-            hbi_tensor k_src_slice, k_dst_slice;
-            hbi_tensor v_src_slice, v_dst_slice;
-
-            hbi_tensor_slice(&src->pages[i].k_tensor, 0, 0, src->pages[i].num_tokens, &k_src_slice);
-            hbi_tensor_slice(&dst->pages[i].k_tensor, 0, 0, src->pages[i].num_tokens, &k_dst_slice);
-            hbi_tensor_copy_into(&k_src_slice, &k_dst_slice);
-
-            hbi_tensor_slice(&src->pages[i].v_tensor, 0, 0, src->pages[i].num_tokens, &v_src_slice);
-            hbi_tensor_slice(&dst->pages[i].v_tensor, 0, 0, src->pages[i].num_tokens, &v_dst_slice);
-            hbi_tensor_copy_into(&v_src_slice, &v_dst_slice);
+            copy_page_tensor_prefix(&src->pages[i].k_tensor, &dst->pages[i].k_tensor,
+                                    src->pages[i].num_tokens);
+            copy_page_tensor_prefix(&src->pages[i].v_tensor, &dst->pages[i].v_tensor,
+                                    src->pages[i].num_tokens);
         }
     }
 
@@ -295,20 +298,10 @@ hbi_status hbi_kv_context_resize(hbi_kv_manager *manager, hbi_context_handle *ha
     for (uint32_t i = 0; i < handle->state.num_pages && i < new_num_pages; ++i) {
         new_pages[i].num_tokens = handle->pages[i].num_tokens;
         if (handle->pages[i].num_tokens > 0) {
-            hbi_tensor k_src_slice, k_dst_slice;
-            hbi_tensor v_src_slice, v_dst_slice;
-
-            hbi_tensor_slice(&handle->pages[i].k_tensor, 0, 0, handle->pages[i].num_tokens,
-                             &k_src_slice);
-            hbi_tensor_slice(&new_pages[i].k_tensor, 0, 0, handle->pages[i].num_tokens,
-                             &k_dst_slice);
-            hbi_tensor_copy_into(&k_src_slice, &k_dst_slice);
-
-            hbi_tensor_slice(&handle->pages[i].v_tensor, 0, 0, handle->pages[i].num_tokens,
-                             &v_src_slice);
-            hbi_tensor_slice(&new_pages[i].v_tensor, 0, 0, handle->pages[i].num_tokens,
-                             &v_dst_slice);
-            hbi_tensor_copy_into(&v_src_slice, &v_dst_slice);
+            copy_page_tensor_prefix(&handle->pages[i].k_tensor, &new_pages[i].k_tensor,
+                                    handle->pages[i].num_tokens);
+            copy_page_tensor_prefix(&handle->pages[i].v_tensor, &new_pages[i].v_tensor,
+                                    handle->pages[i].num_tokens);
         }
     }
 
