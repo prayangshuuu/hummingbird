@@ -138,9 +138,13 @@ typedef struct hbi_model_descriptor {
     uint32_t hidden_size;         /* model hidden dimension */
     uint32_t num_attention_heads; /* query heads per layer */
     uint32_t num_kv_heads;        /* key/value heads (== num_heads for MHA) */
+    uint32_t head_dim;            /* per-head dimension (default hidden / heads) */
     uint32_t intermediate_size;   /* FFN intermediate dim */
     uint32_t vocab_size;          /* token vocabulary size */
     uint32_t max_seq_length;      /* maximum supported sequence length */
+    float rms_norm_eps;           /* RMSNorm epsilon (default 1e-5) */
+    float rope_theta;             /* RoPE base frequency (default 10000.0) */
+    bool tie_word_embeddings;     /* embed_tokens shared with lm_head */
 
     /* MoE parameters (0 for dense models). */
     uint32_t num_experts;        /* total experts per MoE layer */
@@ -253,6 +257,17 @@ typedef struct hbi_model_adapter {
 
     /* Destroy a context created by create_context. NULL-safe. */
     void (*destroy_context)(const struct hbi_model_adapter *self, hbi_model_context *context);
+
+    /* Optional direct-forward API (M1+):
+     *   - bind_weights: bind model weights from a completed load session into `ctx`.
+     *   - forward: process `tokens[0..n_tokens-1]` in order starting at KV position
+     *     `start_pos`, append their K/V states to the KV cache, and write the last
+     *     token's logits[vocab_size] to `logits_out`.
+     *   - reset: clear KV cache / sequence state on `ctx` for a fresh sequence. */
+    hbi_status (*bind_weights)(hbi_model_context *ctx, const hbi_load_session *s);
+    hbi_status (*forward)(hbi_model_context *ctx, const uint32_t *tokens, uint32_t n_tokens,
+                          uint32_t start_pos, float *logits_out);
+    hbi_status (*reset)(hbi_model_context *ctx);
 
     /* Report capabilities as a bitmask of hbi_model_capability flags. */
     uint32_t (*get_capabilities)(const struct hbi_model_adapter *self);
