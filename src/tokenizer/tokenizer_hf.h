@@ -185,10 +185,17 @@ void hbi_bpe_cache_destroy(hbi_hf_bpe_cache *cache);
 hbi_status hbi_bpe_encode_chunk(const hbi_hf_tokenizer_spec *spec, const uint8_t *chunk, size_t len,
                                 hbi_hf_bpe_cache *cache, hbi_token_sequence *out_ids);
 
-/* Decode byte-level BPE token IDs back to UTF-8 text. */
+/* Encode a single UTF-8 chunk via character-level SentencePiece BPE with byte fallback / unk. */
+hbi_status hbi_spm_encode_chunk(const hbi_hf_tokenizer_spec *spec, const uint8_t *chunk, size_t len,
+                                hbi_token_sequence *out_ids);
+
+/* Decode byte-level or SPM BPE token IDs back to UTF-8 text (dispatches by spec->decoder). */
 hbi_status hbi_bpe_decode(const hbi_hf_tokenizer_spec *spec, const hbi_token_id *tokens,
                           uint32_t token_count, bool skip_special, char *out_text,
                           size_t out_capacity, size_t *out_len);
+
+/* Auto-detect whether loaded spec uses SentencePiece/character BPE mode. */
+bool hbi_hf_spec_is_spm(const hbi_hf_tokenizer_spec *spec);
 
 /* Pre-tokenization & added-token splitting (PROMT 17). */
 typedef hbi_status (*hbi_pretok_chunk_fn)(const char *chunk, size_t len, void *ud);

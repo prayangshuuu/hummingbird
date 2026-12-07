@@ -1138,6 +1138,164 @@ static void test_added_token_splitting_and_flags(void) {
     remove(tmp);
 }
 
+/* ── PROMT 18 tests: SentencePiece-style BPE, Metaspace, byte fallback ───── */
+
+static void test_spm_expected_cases_and_roundtrip(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+
+    hbi_hf_tokenizer_spec *bl_spec = NULL;
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_hf_load("tests/fixtures/tok_bytelevel/tokenizer.json", alloc, &bl_spec),
+        HBI_OK);
+    HBI_CHECK(!hbi_hf_spec_is_spm(bl_spec));
+    hbi_hf_tokenizer_spec_destroy(bl_spec);
+
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load("tests/fixtures/tok_spm", alloc, &spec), HBI_OK);
+    HBI_CHECK(hbi_hf_spec_is_spm(spec));
+
+    hbi_tokenizer_manager *mgr = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(spec, alloc, &mgr), HBI_OK);
+
+    FILE *f = fopen("tests/fixtures/tok_spm/expected.json", "rb");
+    HBI_CHECK(f != NULL);
+    HBI_CHECK(fseek(f, 0, SEEK_END) == 0);
+    long sz = ftell(f);
+    HBI_CHECK(sz > 0);
+    HBI_CHECK(fseek(f, 0, SEEK_SET) == 0);
+    char *jbuf = (char *)hbi_alloc(alloc, (size_t)sz + 1u, 0, HBI_MEM_SCRATCH);
+    HBI_CHECK(jbuf != NULL);
+    HBI_CHECK(fread(jbuf, 1, (size_t)sz, f) == (size_t)sz);
+    jbuf[sz] = '\0';
+    fclose(f);
+
+    hbi_json_value *root = NULL;
+    HBI_CHECK_EQ_INT(hbi_json_parse(jbuf, (size_t)sz, alloc, &root), HBI_OK);
+    hbi_free(alloc, jbuf);
+
+    const hbi_json_value *cases = hbi_json_object_get(root, "cases");
+    HBI_CHECK(hbi_json_is_array(cases));
+    size_t n = hbi_json_array_count(cases);
+    HBI_CHECK(n >= 8u);
+
+    hbi_token_sequence *seq = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq, alloc), HBI_OK);
+
+    for (size_t i = 0; i < n; i++) {
+        const hbi_json_value *c = hbi_json_array_at(cases, i);
+        const char *text = hbi_json_as_string(hbi_json_object_get(c, "text"));
+        const hbi_json_value *ids = hbi_json_object_get(c, "ids");
+        HBI_CHECK(text != NULL);
+        HBI_CHECK(hbi_json_is_array(ids));
+
+        hbi_token_sequence_clear(seq);
+        HBI_CHECK_EQ_INT(hbi_tokenizer_manager_encode(mgr, text, strlen(text), seq), HBI_OK);
+
+        size_t exp_n = hbi_json_array_count(ids);
+        HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), (int)exp_n);
+        for (size_t j = 0; j < exp_n; j++) {
+            double ev = hbi_json_as_number(hbi_json_array_at(ids, j));
+            HBI_CHECK_EQ_INT(hbi_token_sequence_get(seq, (uint32_t)j), (int32_t)ev);
+        }
+
+        /* Round-trip decode skipping special tokens (<s>) & stripping leading space. */
+        char dec[512];
+        size_t dec_len = 0u;
+        HBI_CHECK_EQ_INT(hbi_bpe_decode(spec, hbi_token_sequence_data(seq),
+                                        hbi_token_sequence_count(seq), true, dec, sizeof(dec),
+                                        &dec_len),
+                         HBI_OK);
+        HBI_CHECK_EQ_INT((int)dec_len, (int)strlen(text));
+        HBI_CHECK_STR_EQ(dec, text);
+
+        /* With skip_special=false, BOS token "<s>" is preserved at start. */
+        HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode(mgr, hbi_token_sequence_data(seq),
+                                                      hbi_token_sequence_count(seq), dec,
+                                                      sizeof(dec), &dec_len),
+                         HBI_OK);
+        HBI_CHECK(strncmp(dec, "<s>", 3) == 0);
+    }
+
+    /* Check leading-space strip on synthetic token slice [id("▁hello"), id("▁world")] without BOS. */
+    hbi_token_id no_bos[2] = {hbi_vocabulary_lookup(spec->vocab, "\xE2\x96\x81hello"),
+                              hbi_vocabulary_lookup(spec->vocab, "\xE2\x96\x81world")};
+    HBI_CHECK(no_bos[0] != HBI_TOKEN_INVALID_ID && no_bos[1] != HBI_TOKEN_INVALID_ID);
+    char dec_nb[128];
+    size_t dec_nb_len = 0u;
+    HBI_CHECK_EQ_INT(hbi_bpe_decode(spec, no_bos, 2u, true, dec_nb, sizeof(dec_nb), &dec_nb_len),
+                     HBI_OK);
+    HBI_CHECK_STR_EQ(dec_nb, "hello world");
+
+    hbi_token_sequence_destroy(seq);
+    hbi_json_free(root, alloc);
+    hbi_tokenizer_manager_destroy(mgr);
+    hbi_hf_tokenizer_spec_destroy(spec);
+}
+
+static void run_synthetic_spm_case(hbi_allocator *alloc, const char *path,
+                                   const char *prepend_scheme, bool byte_fallback,
+                                   const char *input, const hbi_token_id *exp_ids,
+                                   size_t exp_count) {
+    FILE *f = fopen(path, "wb");
+    HBI_CHECK(f != NULL);
+    fprintf(f,
+            "{\"added_tokens\":[{\"id\":0,\"content\":\"<unk>\",\"special\":true},"
+            "{\"id\":9,\"content\":\"<sep>\",\"special\":true}],"
+            "\"normalizer\":null,"
+            "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\","
+            "\"prepend_scheme\":\"%s\",\"split\":true},"
+            "\"post_processor\":null,"
+            "\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\","
+            "\"prepend_scheme\":\"%s\",\"split\":true},"
+            "\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\","
+            "\"byte_fallback\":%s,"
+            "\"vocab\":{\"<unk>\":0,\"<0xC3>\":1,\"<0xA9>\":2,\"\\u2581\":3,"
+            "\"a\":4,\"b\":5,\"\\u2581a\":6,\"\\u2581b\":7,\"hi\":8,\"<sep>\":9,"
+            "\"\\u2581hi\":10},"
+            "\"merges\":[[\"h\",\"i\"],[\"\\u2581\",\"a\"],[\"\\u2581\",\"b\"],"
+            "[\"\\u2581\",\"hi\"]]}}",
+            prepend_scheme, prepend_scheme, byte_fallback ? "true" : "false");
+    fclose(f);
+
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(path, alloc, &spec), HBI_OK);
+    HBI_CHECK(hbi_hf_spec_is_spm(spec));
+
+    hbi_token_sequence *seq = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq, alloc), HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_hf_encode_with_options(spec, input, strlen(input), NULL, false, true, seq), HBI_OK);
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), (int)exp_count);
+    for (size_t i = 0; i < exp_count; i++) {
+        HBI_CHECK_EQ_INT((int)hbi_token_sequence_get(seq, (uint32_t)i), (int)exp_ids[i]);
+    }
+
+    hbi_token_sequence_destroy(seq);
+    hbi_hf_tokenizer_spec_destroy(spec);
+    remove(path);
+}
+
+static void test_spm_metaspace_and_byte_fallback_off(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    const char *tmp = HB_TEST_TMP_DIR "/tok_spm_metaspace_tmp.json";
+
+    /* prepend_scheme="first": "a<sep>b" -> segment1="▁a"(6), <sep>(9), segment2="b"(5). */
+    const hbi_token_id exp_first[3] = {6, 9, 5};
+    run_synthetic_spm_case(alloc, tmp, "first", true, "a<sep>b", exp_first, 3);
+
+    /* prepend_scheme="always": "a<sep>b" -> "▁a"(6), <sep>(9), "▁b"(7). */
+    const hbi_token_id exp_always[3] = {6, 9, 7};
+    run_synthetic_spm_case(alloc, tmp, "always", true, "a<sep>b", exp_always, 3);
+
+    /* prepend_scheme="never" + split: "a b" -> "a"(4), "▁b"(7). */
+    const hbi_token_id exp_never[2] = {4, 7};
+    run_synthetic_spm_case(alloc, tmp, "never", true, "a b", exp_never, 2);
+
+    /* byte_fallback=false: "é" emits unk(0) instead of <0xC3><0xA9>. */
+    const hbi_token_id exp_unk[2] = {3, 0}; /* "▁"(3), unk(0) for missing 'é' */
+    run_synthetic_spm_case(alloc, tmp, "first", false, "\xC3\xA9", exp_unk, 2);
+}
+
 /* ── main ─────────────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -1202,6 +1360,10 @@ int main(void) {
     HBI_RUN(test_unicode_tables);
     HBI_RUN(test_pretok_scanners_oracle);
     HBI_RUN(test_added_token_splitting_and_flags);
+
+    /* PROMT 18: SentencePiece-style BPE, Metaspace, byte fallback. */
+    HBI_RUN(test_spm_expected_cases_and_roundtrip);
+    HBI_RUN(test_spm_metaspace_and_byte_fallback_off);
 
     return HBI_TEST_END();
 }

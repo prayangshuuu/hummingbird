@@ -519,9 +519,64 @@ def build_tok_spm() -> dict[str, bytes]:
         "chat_template": "llama2_tiny",
     }
 
+    # Pure-Python SentencePiece-style BPE reference encoder (for PROMT 18)
+    spm_ranks: dict[tuple[str, str], int] = {}
+    for rank, (a, b) in enumerate(merges):
+        if (a, b) not in spm_ranks:
+            spm_ranks[(a, b)] = rank
+
+    def py_spm_encode_chunk(chunk: str) -> list[int]:
+        if not chunk:
+            return []
+        syms = list(chunk)
+        while len(syms) >= 2:
+            best_rank = None
+            best_idx = -1
+            for i in range(len(syms) - 1):
+                r = spm_ranks.get((syms[i], syms[i + 1]))
+                if r is not None and (best_rank is None or r < best_rank):
+                    best_rank = r
+                    best_idx = i
+            if best_idx < 0:
+                break
+            syms = syms[:best_idx] + [syms[best_idx] + syms[best_idx + 1]] + syms[best_idx + 2 :]
+        ids: list[int] = []
+        for s in syms:
+            if s in vocab:
+                ids.append(vocab[s])
+            else:
+                for b in s.encode("utf-8"):
+                    ids.append(vocab[f"<0x{b:02X}>"])
+        return ids
+
+    def py_spm_encode_text(text: str, add_bos: bool = True) -> list[int]:
+        out: list[int] = []
+        if add_bos:
+            out.append(vocab["<s>"])
+        if not text:
+            return out
+        norm = "▁" + text.replace(" ", "▁")
+        out.extend(py_spm_encode_chunk(norm))
+        return out
+
+    spm_test_strings = [
+        "",
+        "hello",
+        "hello world",
+        " leading space",
+        "multiple   spaces",
+        "line1\nline2\n",
+        "café",
+        "中文",
+        "😀",
+        "the cat and dog test python 123",
+    ]
+    spm_expected_cases = [{"text": s, "ids": py_spm_encode_text(s)} for s in spm_test_strings]
+
     return {
         "tokenizer.json": (json.dumps(tok_json, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
         "tokenizer_config.json": (json.dumps(tok_cfg, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+        "expected.json": (json.dumps({"cases": spm_expected_cases}, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
     }
 
 
