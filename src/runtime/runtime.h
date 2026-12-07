@@ -37,6 +37,18 @@ typedef struct hbi_runtime_stats {
     hbi_stop_reason stop_reason;
 } hbi_runtime_stats;
 
+typedef struct hbi_sampler_config {
+    float temperature;        /* 0.0f = greedy argmax */
+    uint32_t top_k;           /* 0 = off */
+    float top_p;              /* <=0 or >=1.0 = off */
+    float min_p;              /* 0.0f = off */
+    float repetition_penalty; /* <=0 or 1.0f = off */
+    float presence_penalty;   /* 0.0f = off */
+    float frequency_penalty;  /* 0.0f = off */
+    uint32_t penalty_last_n;  /* 0 = all accepted tokens when penalties active */
+    uint64_t seed;            /* deterministic PRNG seed */
+} hbi_sampler_config;
+
 typedef struct hbi_runtime_config {
     uint32_t max_new_tokens;
     bool greedy;
@@ -45,6 +57,7 @@ typedef struct hbi_runtime_config {
     const uint32_t *eos_ids;
     uint32_t n_eos;
     hbi_sampler_type sampler; /* Added for HBI_SAMPLER_GREEDY etc. */
+    hbi_sampler_config sampler_config;
 } hbi_runtime_config;
 
 /* Forward declarations */

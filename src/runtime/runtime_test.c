@@ -15,6 +15,7 @@
 #include "runtime/sampler.h"
 #include "runtime/session.h"
 
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -379,6 +380,175 @@ static void test_runtime_generate_controls_tiny_llama(void) {
     hbi_format_handler_registry_clear();
 }
 
+static void test_sampler_suite(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+
+    /* 1. Greedy equivalence & lowest-id tie breaking & top_k=1 == greedy. */
+    float tie_buf[5] = {1.0f, 3.5f, 3.5f, 2.0f, -1.0f};
+    hbi_shape s5 = {.rank = 1, .dims = {5}};
+    hbi_tensor t5;
+    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&t5, HBI_DTYPE_FP32, &s5, tie_buf, sizeof(tie_buf)), HBI_OK);
+
+    hbi_sampler *s_greedy = NULL;
+    hbi_sampler_config cfg_greedy = {.temperature = 0.0f, .seed = 123};
+    HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_greedy, 5, alloc, &s_greedy), HBI_OK);
+    uint32_t tok = 99;
+    HBI_CHECK_EQ_INT(hbi_sampler_sample(s_greedy, &t5, &tok), HBI_OK);
+    HBI_CHECK_EQ_INT(tok, 1); /* lowest index wins tie (1 vs 2) */
+    uint32_t gtok = 99;
+    HBI_CHECK_EQ_INT(hbi_sampler_greedy(&t5, &gtok), HBI_OK);
+    HBI_CHECK_EQ_INT(gtok, 1);
+    hbi_sampler_destroy(s_greedy);
+
+    hbi_sampler *s_tk1 = NULL;
+    hbi_sampler_config cfg_tk1 = {.temperature = 0.9f, .top_k = 1, .seed = 999};
+    HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_tk1, 5, alloc, &s_tk1), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_sampler_sample(s_tk1, &t5, &tok), HBI_OK);
+    HBI_CHECK_EQ_INT(tok, 1);
+    hbi_sampler_destroy(s_tk1);
+
+    /* 2. Determinism: same seed gives identical sequence; different seed diverges on flat logits. */
+    float flat_buf[8] = {0};
+    hbi_shape s8 = {.rank = 1, .dims = {8}};
+    hbi_tensor t8;
+    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&t8, HBI_DTYPE_FP32, &s8, flat_buf, sizeof(flat_buf)), HBI_OK);
+
+    hbi_sampler_config cfg_a = {.temperature = 1.0f, .seed = 42};
+    hbi_sampler_config cfg_b = {.temperature = 1.0f, .seed = 4242};
+    hbi_sampler *sa1 = NULL, *sa2 = NULL, *sb = NULL;
+    HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_a, 8, alloc, &sa1), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_a, 8, alloc, &sa2), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_b, 8, alloc, &sb), HBI_OK);
+
+    int diff_found = 0;
+    uint32_t seq_a1[16];
+    for (int i = 0; i < 16; i++) {
+        uint32_t ta = 0, ta2 = 0, tb = 0;
+        HBI_CHECK_EQ_INT(hbi_sampler_sample(sa1, &t8, &ta), HBI_OK);
+        HBI_CHECK_EQ_INT(hbi_sampler_sample(sa2, &t8, &ta2), HBI_OK);
+        HBI_CHECK_EQ_INT(hbi_sampler_sample(sb, &t8, &tb), HBI_OK);
+        HBI_CHECK_EQ_INT(ta, ta2);
+        seq_a1[i] = ta;
+        if (ta != tb) {
+            diff_found = 1;
+        }
+    }
+    HBI_CHECK(diff_found == 1);
+    hbi_sampler_reset(sa1);
+    for (int i = 0; i < 16; i++) {
+        uint32_t ta = 0;
+        HBI_CHECK_EQ_INT(hbi_sampler_sample(sa1, &t8, &ta), HBI_OK);
+        HBI_CHECK_EQ_INT(ta, seq_a1[i]);
+    }
+    hbi_sampler_destroy(sa1);
+    hbi_sampler_destroy(sa2);
+    hbi_sampler_destroy(sb);
+
+    /* 3. Statistical check: 100,000 samples on fixed 5-way distribution within +-1%. */
+    float dist_logits[5] = {0.0f, 1.0f, 2.0f, 0.5f, -0.5f};
+    double exps[5];
+    double exp_sum = 0.0;
+    for (int i = 0; i < 5; i++) {
+        exps[i] = exp((double)dist_logits[i]);
+        exp_sum += exps[i];
+    }
+    hbi_tensor td;
+    HBI_CHECK_EQ_INT(
+        hbi_tensor_wrap(&td, HBI_DTYPE_FP32, &s5, dist_logits, sizeof(dist_logits)), HBI_OK);
+    hbi_sampler_config cfg_stat = {.temperature = 1.0f, .top_p = 1.0f, .seed = 777};
+    hbi_sampler *s_stat = NULL;
+    HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_stat, 5, alloc, &s_stat), HBI_OK);
+    uint32_t counts[5] = {0};
+    const uint32_t N_SAMPLES = 100000u;
+    for (uint32_t i = 0; i < N_SAMPLES; i++) {
+        uint32_t sampled = 0;
+        HBI_CHECK_EQ_INT(hbi_sampler_sample(s_stat, &td, &sampled), HBI_OK);
+        HBI_CHECK(sampled < 5u);
+        counts[sampled]++;
+    }
+    for (int i = 0; i < 5; i++) {
+        double p_exp = exps[i] / exp_sum;
+        double p_obs = (double)counts[i] / (double)N_SAMPLES;
+        HBI_CHECK(fabs(p_obs - p_exp) < 0.01);
+    }
+    hbi_sampler_destroy(s_stat);
+
+    /* 4. Top-p cutoff & Min-p cutoff on handcrafted distribution.
+     * softmax([log(5), log(3), log(1), log(1)]) = [0.5, 0.3, 0.1, 0.1].
+     * With top_p=0.75, tokens 0 (0.5) + 1 (0.3) reach 0.8 >= 0.75, so {2,3} are never sampled. */
+    float tp_logits[4] = {logf(5.0f), logf(3.0f), logf(1.0f), logf(1.0f)};
+    hbi_shape s4 = {.rank = 1, .dims = {4}};
+    hbi_tensor t_tp;
+    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&t_tp, HBI_DTYPE_FP32, &s4, tp_logits, sizeof(tp_logits)),
+                     HBI_OK);
+
+    hbi_sampler_config cfg_tp = {.temperature = 1.0f, .top_p = 0.75f, .seed = 11};
+    hbi_sampler *s_tp = NULL;
+    HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_tp, 4, alloc, &s_tp), HBI_OK);
+    for (int i = 0; i < 500; i++) {
+        uint32_t out = 0;
+        HBI_CHECK_EQ_INT(hbi_sampler_sample(s_tp, &t_tp, &out), HBI_OK);
+        HBI_CHECK(out == 0u || out == 1u);
+    }
+    hbi_sampler_destroy(s_tp);
+
+    /* Min-p = 0.4 -> thresh = 0.4 * 0.5 = 0.2, keeps only {0 (0.5), 1 (0.3)}. */
+    hbi_sampler_config cfg_mp = {.temperature = 1.0f, .min_p = 0.4f, .seed = 22};
+    hbi_sampler *s_mp = NULL;
+    HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_mp, 4, alloc, &s_mp), HBI_OK);
+    for (int i = 0; i < 500; i++) {
+        uint32_t out = 0;
+        HBI_CHECK_EQ_INT(hbi_sampler_sample(s_mp, &t_tp, &out), HBI_OK);
+        HBI_CHECK(out == 0u || out == 1u);
+    }
+    hbi_sampler_destroy(s_mp);
+
+    /* 5. Top-k=2 keeps only top 2 tokens {0, 1}. */
+    hbi_sampler_config cfg_tk2 = {.temperature = 1.0f, .top_k = 2, .seed = 33};
+    hbi_sampler *s_tk2 = NULL;
+    HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_tk2, 4, alloc, &s_tk2), HBI_OK);
+    for (int i = 0; i < 500; i++) {
+        uint32_t out = 0;
+        HBI_CHECK_EQ_INT(hbi_sampler_sample(s_tk2, &t_tp, &out), HBI_OK);
+        HBI_CHECK(out == 0u || out == 1u);
+    }
+    hbi_sampler_destroy(s_tk2);
+
+    /* 6. Repetition penalty (HF semantics: positive/rep, negative*rep) & sliding window. */
+    float rep_pos[3] = {4.0f, 3.0f, 1.0f};
+    hbi_shape s3 = {.rank = 1, .dims = {3}};
+    hbi_tensor t_rep_pos;
+    HBI_CHECK_EQ_INT(
+        hbi_tensor_wrap(&t_rep_pos, HBI_DTYPE_FP32, &s3, rep_pos, sizeof(rep_pos)), HBI_OK);
+
+    hbi_sampler_config cfg_rep = {
+        .temperature = 0.0f, .repetition_penalty = 2.0f, .penalty_last_n = 2};
+    hbi_sampler *s_rep = NULL;
+    HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_rep, 3, alloc, &s_rep), HBI_OK);
+    /* Before accept: argmax is 0 (4.0 > 3.0). */
+    HBI_CHECK_EQ_INT(hbi_sampler_sample(s_rep, &t_rep_pos, &tok), HBI_OK);
+    HBI_CHECK_EQ_INT(tok, 0);
+    /* Accept token 0: 4.0 / 2.0 = 2.0 < 3.0 -> argmax shifts to 1! */
+    HBI_CHECK_EQ_INT(hbi_sampler_accept(s_rep, 0), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_sampler_sample(s_rep, &t_rep_pos, &tok), HBI_OK);
+    HBI_CHECK_EQ_INT(tok, 1);
+
+    /* Negative logit case: [-1.0, -1.5, -5.0]; accept token 0 -> -1.0 * 2.0 = -2.0 < -1.5 -> argmax becomes 1! */
+    float rep_neg[3] = {-1.0f, -1.5f, -5.0f};
+    hbi_tensor t_rep_neg;
+    HBI_CHECK_EQ_INT(
+        hbi_tensor_wrap(&t_rep_neg, HBI_DTYPE_FP32, &s3, rep_neg, sizeof(rep_neg)), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_sampler_sample(s_rep, &t_rep_neg, &tok), HBI_OK);
+    HBI_CHECK_EQ_INT(tok, 1);
+
+    /* Sliding window of 2: accept 2 and 2 -> evicts 0! Argmax on rep_pos returns to 0! */
+    HBI_CHECK_EQ_INT(hbi_sampler_accept(s_rep, 2), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_sampler_accept(s_rep, 2), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_sampler_sample(s_rep, &t_rep_pos, &tok), HBI_OK);
+    HBI_CHECK_EQ_INT(tok, 0);
+    hbi_sampler_destroy(s_rep);
+}
+
 int main(void) {
     HBI_TEST_BEGIN("runtime");
     HBI_CHECK_EQ_INT(hbi_runtime_selftest(), HBI_OK);
@@ -392,5 +562,6 @@ int main(void) {
     HBI_RUN(test_pipeline_reset_frees_planner_no_leak);
     HBI_RUN(test_sampler_and_unsupported_adapter);
     HBI_RUN(test_runtime_generate_controls_tiny_llama);
+    HBI_RUN(test_sampler_suite);
     return HBI_TEST_END();
 }

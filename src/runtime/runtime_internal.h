@@ -56,6 +56,7 @@ typedef struct hbi_runtime_session {
 
     /* Execution state */
     struct hbi_exec_context *exec_ctx;
+    struct hbi_sampler *sampler;
     float *logits;
     uint32_t logits_vocab;
     uint32_t n_past;

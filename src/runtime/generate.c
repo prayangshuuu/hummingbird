@@ -94,6 +94,7 @@ hbi_status hbi_runtime_generate_tokens(
             return st;
         }
         s->n_past = 0;
+        hbi_sampler_reset(s->sampler);
     }
 
     uint32_t max_seq = s->descriptor.max_seq_length;
@@ -113,6 +114,15 @@ hbi_status hbi_runtime_generate_tokens(
     s->n_past += n_prompt;
     s->prefill_tokens = n_prompt;
     s->stats.prefill_tokens = n_prompt;
+
+    if (s->sampler) {
+        for (uint32_t i = 0; i < n_prompt; i++) {
+            st = hbi_sampler_accept(s->sampler, prompt_tokens[i]);
+            if (st != HBI_OK) {
+                return st;
+            }
+        }
+    }
 
     hbi_decode_state *dec_state = NULL;
     if (s->tok_mgr) {
@@ -147,7 +157,11 @@ hbi_status hbi_runtime_generate_tokens(
         }
 
         uint32_t next_token = 0;
-        st = hbi_sampler_greedy(&logits_view, &next_token);
+        if (s->sampler) {
+            st = hbi_sampler_sample(s->sampler, &logits_view, &next_token);
+        } else {
+            st = hbi_sampler_greedy(&logits_view, &next_token);
+        }
         if (st != HBI_OK) {
             s->stats.decode_time_ns = hbi_time_monotonic_ns() - t_dec0;
             hbi_decode_state_destroy(dec_state);
@@ -157,6 +171,15 @@ hbi_status hbi_runtime_generate_tokens(
         if (is_eos_token(s, next_token)) {
             s->stats.stop_reason = HBI_STOP_EOS;
             break;
+        }
+
+        if (s->sampler) {
+            st = hbi_sampler_accept(s->sampler, next_token);
+            if (st != HBI_OK) {
+                s->stats.decode_time_ns = hbi_time_monotonic_ns() - t_dec0;
+                hbi_decode_state_destroy(dec_state);
+                return st;
+            }
         }
 
         text_buf[0] = '\0';

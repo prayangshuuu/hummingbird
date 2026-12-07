@@ -91,6 +91,34 @@ static void populate_eos_ids(hbi_runtime_session *s, const hbi_load_session *mod
     s->config.n_eos = s->eos_count;
 }
 
+static void populate_sampler_defaults(hbi_runtime_session *s, const hbi_load_session *model) {
+    hbi_sampler_config *sc = &s->config.sampler_config;
+    if (!s->config.greedy && model) {
+        const hbi_model_metadata *md = hbi_load_session_metadata(model);
+        if (md) {
+            float opt_f = 0.0f;
+            if (sc->temperature == 0.0f &&
+                hbi_model_metadata_get_f32(md, "generation.temperature", &opt_f) == HBI_OK &&
+                opt_f >= 0.0f) {
+                sc->temperature = opt_f;
+            }
+            if (sc->top_p == 0.0f &&
+                hbi_model_metadata_get_f32(md, "generation.top_p", &opt_f) == HBI_OK &&
+                opt_f > 0.0f && opt_f <= 1.0f) {
+                sc->top_p = opt_f;
+            }
+            uint32_t opt_k = 0;
+            if (sc->top_k == 0 &&
+                hbi_model_metadata_get_u32(md, "generation.top_k", &opt_k) == HBI_OK) {
+                sc->top_k = opt_k;
+            }
+        }
+    }
+    if (s->config.greedy) {
+        sc->temperature = 0.0f;
+    }
+}
+
 /* ── Internal pipeline-state teardown ───────────────────────────────────
  * Releases the objects that are rebuilt on each hbi_runtime_generate() call.
  * Does NOT touch the long-lived objects (kv_manager, kv_ctx, model_ctx). */
@@ -168,6 +196,7 @@ hbi_status hbi_runtime_session_create(const hbi_load_session *model,
     }
     apply_default_config(&s->config);
     populate_eos_ids(s, model);
+    populate_sampler_defaults(s, model);
 
     /* Initialise the atomic cancel flag to false. */
     atomic_store_explicit(&s->cancel_flag, false, memory_order_relaxed);
@@ -216,6 +245,13 @@ hbi_status hbi_runtime_session_create(const hbi_load_session *model,
                 return HBI_ERR_SET(HBI_ERR_OOM, 0, "runtime_session_create: logits alloc failed");
             }
             s->logits_vocab = s->descriptor.vocab_size;
+
+            st = hbi_sampler_create(&s->config.sampler_config, s->logits_vocab, allocator,
+                                    &s->sampler);
+            if (st != HBI_OK) {
+                hbi_runtime_session_destroy(s);
+                return st;
+            }
         }
     }
 
@@ -274,6 +310,11 @@ void hbi_runtime_session_destroy(hbi_runtime_session *s) {
     /* Tear down per-generate pipeline state first. */
     hbi_session_pipeline_reset(s);
 
+    if (s->sampler) {
+        hbi_sampler_destroy(s->sampler);
+        s->sampler = NULL;
+    }
+
     if (s->logits) {
         hbi_free(s->allocator, s->logits);
         s->logits = NULL;
@@ -320,6 +361,7 @@ hbi_status hbi_session_reset(hbi_runtime_session *s) {
     }
     atomic_store_explicit(&s->cancel_flag, false, memory_order_release);
     s->n_past = 0;
+    hbi_sampler_reset(s->sampler);
     if (s->model_ctx && s->adapter && s->adapter->reset) {
         return s->adapter->reset(s->model_ctx);
     }
