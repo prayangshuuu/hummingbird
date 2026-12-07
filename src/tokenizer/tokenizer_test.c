@@ -1,7 +1,9 @@
 /* tokenizer_test.c — comprehensive tests for the Tokenizer Framework (RFC-013). */
 #include "tokenizer/tokenizer_internal.h"
+#include "tokenizer/tokenizer_hf.h"
 
 #include "hbi_test.h"
+#include "platform/platform.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -575,6 +577,176 @@ static void test_selftest(void) {
     HBI_CHECK_STR_EQ(hbi_tokenizer_name(), "tokenizer");
 }
 
+static void test_vocabulary_300k_scale(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_vocabulary *vocab = NULL;
+    HBI_CHECK_EQ_INT(hbi_vocabulary_create(&vocab, alloc, 16u), HBI_OK);
+
+    const uint32_t N = 300000u;
+    uint64_t t0 = hbi_time_monotonic_ns();
+    char buf[32];
+    for (uint32_t i = 0; i < N; i++) {
+        snprintf(buf, sizeof(buf), "tok_%06u", i);
+        HBI_CHECK_EQ_INT(hbi_vocabulary_add(vocab, buf, i), HBI_OK);
+    }
+    uint64_t elapsed_ms = (hbi_time_monotonic_ns() - t0) / 1000000ULL;
+    HBI_CHECK_EQ_INT(hbi_vocabulary_size(vocab), N);
+    HBI_CHECK_EQ_INT(hbi_vocabulary_lookup(vocab, "tok_000000"), 0u);
+    HBI_CHECK_EQ_INT(hbi_vocabulary_lookup(vocab, "tok_150000"), 150000u);
+    HBI_CHECK_EQ_INT(hbi_vocabulary_lookup(vocab, "tok_299999"), 299999u);
+    HBI_CHECK_STR_EQ(hbi_vocabulary_text(vocab, 299999u), "tok_299999");
+    printf("  [vocab-300k] inserted %u tokens in %llu ms\n", N,
+           (unsigned long long)elapsed_ms);
+
+    hbi_vocabulary_destroy(vocab);
+}
+
+static void test_hf_load_tok_bytelevel(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load("tests/fixtures/tok_bytelevel", alloc, &spec), HBI_OK);
+    HBI_CHECK(spec != NULL);
+    HBI_CHECK_STR_EQ(spec->model_type, "BPE");
+    HBI_CHECK(!spec->byte_fallback);
+    HBI_CHECK(!spec->ignore_merges);
+    HBI_CHECK(hbi_vocabulary_size(spec->vocab) >= 300u);
+    HBI_CHECK(spec->merge_count >= 50u);
+
+    hbi_token_id id_t = hbi_vocabulary_lookup(spec->vocab, "t");
+    hbi_token_id id_h = hbi_vocabulary_lookup(spec->vocab, "h");
+    hbi_token_id id_th = hbi_vocabulary_lookup(spec->vocab, "th");
+    HBI_CHECK(id_t != HBI_TOKEN_INVALID_ID && id_h != HBI_TOKEN_INVALID_ID &&
+              id_th != HBI_TOKEN_INVALID_ID);
+    uint32_t rank = UINT32_MAX, merged = HBI_TOKEN_INVALID_ID;
+    HBI_CHECK(hbi_hf_merge_lookup(spec, id_t, id_h, &rank, &merged));
+    HBI_CHECK_EQ_INT(rank, 0u);
+    HBI_CHECK_EQ_INT(merged, id_th);
+
+    hbi_token_id eos_id = hbi_vocabulary_lookup(spec->vocab, "<|endoftext|>");
+    hbi_token_id bos_id = hbi_vocabulary_lookup(spec->vocab, "<|bos|>");
+    HBI_CHECK(eos_id != HBI_TOKEN_INVALID_ID && bos_id != HBI_TOKEN_INVALID_ID);
+    HBI_CHECK(hbi_vocabulary_is_special(spec->vocab, eos_id));
+    HBI_CHECK(hbi_vocabulary_is_special(spec->vocab, bos_id));
+    HBI_CHECK_EQ_INT((int)spec->num_added_tokens, 3);
+
+    HBI_CHECK_EQ_INT(spec->normalizer.kind, HBI_HF_STEP_NFC);
+    HBI_CHECK_EQ_INT(spec->pre_tokenizer.kind, HBI_HF_STEP_SEQUENCE);
+    HBI_CHECK_EQ_INT((int)spec->pre_tokenizer.num_children, 2);
+    HBI_CHECK_EQ_INT(spec->pre_tokenizer.children[0].kind, HBI_HF_STEP_SPLIT);
+    HBI_CHECK_EQ_INT(spec->pre_tokenizer.children[0].pattern_id, HBI_HF_PAT_GPT2);
+    HBI_CHECK_EQ_INT(spec->pre_tokenizer.children[1].kind, HBI_HF_STEP_BYTE_LEVEL);
+    HBI_CHECK(!spec->pre_tokenizer.children[1].add_prefix_space);
+    HBI_CHECK(!spec->pre_tokenizer.children[1].use_regex);
+    HBI_CHECK_EQ_INT(spec->decoder.kind, HBI_HF_STEP_BYTE_LEVEL);
+
+    HBI_CHECK(spec->cfg_bos_token != NULL);
+    HBI_CHECK_STR_EQ(spec->cfg_bos_token, "<|bos|>");
+    HBI_CHECK(spec->cfg_eos_token != NULL);
+    HBI_CHECK_STR_EQ(spec->cfg_eos_token, "<|endoftext|>");
+    HBI_CHECK(spec->chat_template != NULL);
+
+    hbi_hf_tokenizer_spec_destroy(spec);
+}
+
+static void test_hf_load_tok_spm(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load("tests/fixtures/tok_spm/tokenizer.json", alloc, &spec),
+                     HBI_OK);
+    HBI_CHECK(spec != NULL);
+    HBI_CHECK_STR_EQ(spec->model_type, "BPE");
+    HBI_CHECK(spec->byte_fallback);
+    HBI_CHECK_EQ_INT((int)spec->unk_id, 0);
+    HBI_CHECK(hbi_vocabulary_size(spec->vocab) >= 300u);
+    HBI_CHECK(spec->merge_count >= 50u);
+
+    hbi_token_id id_w = hbi_vocabulary_lookup(spec->vocab, "w");
+    hbi_token_id id_o = hbi_vocabulary_lookup(spec->vocab, "o");
+    hbi_token_id id_wo = hbi_vocabulary_lookup(spec->vocab, "wo");
+    HBI_CHECK(hbi_hf_merge_lookup(spec, id_w, id_o, NULL, &id_wo));
+
+    HBI_CHECK_EQ_INT(spec->normalizer.kind, HBI_HF_STEP_SEQUENCE);
+    HBI_CHECK_EQ_INT((int)spec->normalizer.num_children, 2);
+    HBI_CHECK_EQ_INT(spec->normalizer.children[0].kind, HBI_HF_STEP_PREPEND);
+    HBI_CHECK_EQ_INT(spec->normalizer.children[1].kind, HBI_HF_STEP_REPLACE);
+    HBI_CHECK_EQ_INT(spec->pre_tokenizer.kind, HBI_HF_STEP_NONE);
+
+    HBI_CHECK(spec->post_has_bos);
+    HBI_CHECK_EQ_INT(spec->post_bos_id, 1u);
+    HBI_CHECK(spec->cfg_add_bos_token);
+
+    HBI_CHECK_EQ_INT(spec->decoder.kind, HBI_HF_STEP_SEQUENCE);
+    HBI_CHECK_EQ_INT((int)spec->decoder.num_children, 4);
+    HBI_CHECK_EQ_INT(spec->decoder.children[0].kind, HBI_HF_STEP_REPLACE);
+    HBI_CHECK_EQ_INT(spec->decoder.children[1].kind, HBI_HF_STEP_BYTE_FALLBACK);
+    HBI_CHECK_EQ_INT(spec->decoder.children[2].kind, HBI_HF_STEP_FUSE);
+    HBI_CHECK_EQ_INT(spec->decoder.children[3].kind, HBI_HF_STEP_STRIP);
+
+    hbi_hf_tokenizer_spec_destroy(spec);
+}
+
+static void write_str_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    HBI_CHECK(f != NULL);
+    HBI_CHECK(fwrite(text, 1, strlen(text), f) == strlen(text));
+    fclose(f);
+}
+
+static void test_hf_load_metaspace_and_unsupported(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    const char *tmp = HB_TEST_TMP_DIR "/tok_hf_tmp.json";
+    hbi_hf_tokenizer_spec *spec = NULL;
+    char ebuf[256];
+
+    write_str_file(tmp,
+                   "{\"added_tokens\":[],\"normalizer\":null,"
+                   "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"_\","
+                   "\"prepend_scheme\":\"first\",\"split\":true},"
+                   "\"post_processor\":null,\"decoder\":null,"
+                   "\"model\":{\"type\":\"BPE\",\"vocab\":{\"_\":0,\"a\":1},\"merges\":[]}}");
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_OK);
+    HBI_CHECK_EQ_INT(spec->pre_tokenizer.kind, HBI_HF_STEP_METASPACE);
+    HBI_CHECK_EQ_INT(spec->pre_tokenizer.prepend_scheme, HBI_HF_PREPEND_FIRST);
+    HBI_CHECK_STR_EQ(spec->pre_tokenizer.replacement, "_");
+    HBI_CHECK(spec->pre_tokenizer.split_flag);
+    hbi_hf_tokenizer_spec_destroy(spec);
+
+    write_str_file(tmp,
+                   "{\"added_tokens\":[],\"normalizer\":null,"
+                   "\"pre_tokenizer\":{\"type\":\"Punctuation\"},"
+                   "\"post_processor\":null,\"decoder\":null,"
+                   "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}");
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_ERR_UNSUPPORTED);
+    hbi_error_format(ebuf, sizeof(ebuf));
+    HBI_CHECK(strstr(ebuf, "Punctuation") != NULL);
+
+    write_str_file(tmp,
+                   "{\"added_tokens\":[],\"normalizer\":{\"type\":\"Lowercase\"},"
+                   "\"pre_tokenizer\":null,\"post_processor\":null,\"decoder\":null,"
+                   "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}");
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_ERR_UNSUPPORTED);
+    hbi_error_format(ebuf, sizeof(ebuf));
+    HBI_CHECK(strstr(ebuf, "Lowercase") != NULL);
+
+    write_str_file(tmp,
+                   "{\"added_tokens\":[],\"normalizer\":null,\"pre_tokenizer\":null,"
+                   "\"post_processor\":null,\"decoder\":{\"type\":\"WordPiece\"},"
+                   "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}");
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_ERR_UNSUPPORTED);
+    hbi_error_format(ebuf, sizeof(ebuf));
+    HBI_CHECK(strstr(ebuf, "WordPiece") != NULL);
+
+    write_str_file(tmp,
+                   "{\"added_tokens\":[],\"normalizer\":null,\"pre_tokenizer\":null,"
+                   "\"post_processor\":null,\"decoder\":null,"
+                   "\"model\":{\"type\":\"Unigram\",\"vocab\":{}}}");
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_ERR_UNSUPPORTED);
+    hbi_error_format(ebuf, sizeof(ebuf));
+    HBI_CHECK(strstr(ebuf, "Unigram") != NULL);
+
+    remove(tmp);
+}
+
 /* ── main ─────────────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -622,6 +794,12 @@ int main(void) {
 
     /* Selftest. */
     HBI_RUN(test_selftest);
+
+    /* PROMT 15: scalability + HF tokenizer.json loader. */
+    HBI_RUN(test_vocabulary_300k_scale);
+    HBI_RUN(test_hf_load_tok_bytelevel);
+    HBI_RUN(test_hf_load_tok_spm);
+    HBI_RUN(test_hf_load_metaspace_and_unsupported);
 
     return HBI_TEST_END();
 }

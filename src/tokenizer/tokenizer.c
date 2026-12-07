@@ -253,14 +253,25 @@ void hbi_token_sequence_clear(hbi_token_sequence *seq) {
 
 /* ── Vocabulary ───────────────────────────────────────────────────────────── */
 
+#define VOCAB_CHUNK_BYTES (64u * 1024u)
+
 /* FNV-1a hash for token text. */
-static size_t vocab_hash(const char *text, size_t capacity) {
+static size_t vocab_hash_text(const char *text, size_t len, size_t capacity) {
     uint64_t h = 0xcbf29ce484222325ULL;
-    for (const char *p = text; *p; p++) {
-        h ^= (uint64_t)(uint8_t)*p;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(uint8_t)text[i];
         h *= 0x100000001b3ULL;
     }
     return (size_t)(h & (uint64_t)(capacity - 1u));
+}
+
+/* SplitMix64 integer mix for token ID hash. */
+static size_t vocab_hash_id(hbi_token_id id, size_t capacity) {
+    uint64_t x = (uint64_t)id + 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+    x ^= x >> 31u;
+    return (size_t)(x & (uint64_t)(capacity - 1u));
 }
 
 static size_t vocab_next_pow2(size_t n) {
@@ -271,6 +282,28 @@ static size_t vocab_next_pow2(size_t n) {
     return cap;
 }
 
+static const char *vocab_intern_string(hbi_vocabulary *v, const char *text, size_t len) {
+    size_t need = len + 1u;
+    hbi_vocab_string_chunk *c = v->str_head;
+    if (!c || need > c->cap - c->used) {
+        size_t chunk_cap = need > VOCAB_CHUNK_BYTES ? need : VOCAB_CHUNK_BYTES;
+        c = (hbi_vocab_string_chunk *)hbi_alloc(v->allocator,
+                                                sizeof(hbi_vocab_string_chunk) + chunk_cap, 0,
+                                                HBI_MEM_GENERAL);
+        if (!c) {
+            return NULL;
+        }
+        c->cap = chunk_cap;
+        c->used = 0u;
+        c->next = v->str_head;
+        v->str_head = c;
+    }
+    char *dst = c->data + c->used;
+    memcpy(dst, text, need);
+    c->used += need;
+    return dst;
+}
+
 hbi_status hbi_vocabulary_create(hbi_vocabulary **out, hbi_allocator *allocator,
                                  size_t initial_capacity) {
     if (!out || !allocator) {
@@ -279,23 +312,31 @@ hbi_status hbi_vocabulary_create(hbi_vocabulary **out, hbi_allocator *allocator,
     if (initial_capacity < 16u) {
         initial_capacity = 16u;
     }
-    size_t cap = vocab_next_pow2(initial_capacity);
+    size_t entry_cap = initial_capacity;
+    size_t hash_cap = vocab_next_pow2(initial_capacity * 2u);
 
     hbi_vocabulary *v =
         (hbi_vocabulary *)hbi_alloc(allocator, sizeof(hbi_vocabulary), 0, HBI_MEM_GENERAL);
     if (!v) {
         return HBI_ERR_SET(HBI_ERR_OOM, 0, "vocabulary allocation failed");
     }
-    v->table =
-        (hbi_vocab_entry *)hbi_alloc(allocator, cap * sizeof(hbi_vocab_entry), 0, HBI_MEM_GENERAL);
-    if (!v->table) {
-        hbi_free(allocator, v);
+    memset(v, 0, sizeof(*v));
+    v->allocator = allocator;
+
+    v->entries = (hbi_vocab_entry *)hbi_alloc(allocator, entry_cap * sizeof(hbi_vocab_entry), 0,
+                                              HBI_MEM_GENERAL);
+    v->text_slots =
+        (size_t *)hbi_alloc(allocator, hash_cap * sizeof(size_t), 0, HBI_MEM_GENERAL);
+    v->id_slots = (size_t *)hbi_alloc(allocator, hash_cap * sizeof(size_t), 0, HBI_MEM_GENERAL);
+    if (!v->entries || !v->text_slots || !v->id_slots) {
+        hbi_vocabulary_destroy(v);
         return HBI_ERR_SET(HBI_ERR_OOM, 0, "vocabulary table allocation failed");
     }
-    memset(v->table, 0, cap * sizeof(hbi_vocab_entry));
-    v->table_capacity = cap;
+    memset(v->text_slots, 0, hash_cap * sizeof(size_t));
+    memset(v->id_slots, 0, hash_cap * sizeof(size_t));
+    v->entry_capacity = entry_cap;
+    v->table_capacity = hash_cap;
     v->count = 0u;
-    v->allocator = allocator;
     for (int i = 0; i < HBI_SPECIAL_COUNT; i++) {
         v->special_ids[i] = HBI_TOKEN_INVALID_ID;
     }
@@ -308,58 +349,96 @@ void hbi_vocabulary_destroy(hbi_vocabulary *vocab) {
         return;
     }
     hbi_allocator *a = vocab->allocator;
-    hbi_free(a, vocab->table);
+    hbi_vocab_string_chunk *c = vocab->str_head;
+    while (c) {
+        hbi_vocab_string_chunk *next = c->next;
+        hbi_free(a, c);
+        c = next;
+    }
+    hbi_free(a, vocab->entries);
+    hbi_free(a, vocab->text_slots);
+    hbi_free(a, vocab->id_slots);
     hbi_free(a, vocab);
 }
 
-/* Find slot by text (for lookup). Returns the slot index, or table_capacity if not found. */
-static size_t vocab_find_slot(const hbi_vocabulary *vocab, const char *text) {
-    size_t idx = vocab_hash(text, vocab->table_capacity);
+static size_t vocab_find_by_text(const hbi_vocabulary *vocab, const char *text, size_t len) {
+    size_t idx = vocab_hash_text(text, len, vocab->table_capacity);
     for (size_t i = 0u; i < vocab->table_capacity; i++) {
         size_t slot = (idx + i) & (vocab->table_capacity - 1u);
-        if (!vocab->table[slot].occupied) {
-            return vocab->table_capacity; /* not found */
+        size_t val = vocab->text_slots[slot];
+        if (val == 0u) {
+            return vocab->entry_capacity;
         }
-        if (strcmp(vocab->table[slot].text, text) == 0) {
-            return slot;
+        size_t eidx = val - 1u;
+        if (vocab->entries[eidx].text_len == len &&
+            memcmp(vocab->entries[eidx].text, text, len) == 0) {
+            return eidx;
         }
     }
-    return vocab->table_capacity;
+    return vocab->entry_capacity;
 }
 
-/* Find slot by ID (linear scan — acceptable for framework-level vocabulary sizes). */
 static size_t vocab_find_by_id(const hbi_vocabulary *vocab, hbi_token_id id) {
+    size_t idx = vocab_hash_id(id, vocab->table_capacity);
     for (size_t i = 0u; i < vocab->table_capacity; i++) {
-        if (vocab->table[i].occupied && vocab->table[i].id == id) {
-            return i;
+        size_t slot = (idx + i) & (vocab->table_capacity - 1u);
+        size_t val = vocab->id_slots[slot];
+        if (val == 0u) {
+            return vocab->entry_capacity;
+        }
+        size_t eidx = val - 1u;
+        if (vocab->entries[eidx].id == id) {
+            return eidx;
         }
     }
-    return vocab->table_capacity;
+    return vocab->entry_capacity;
 }
 
-static hbi_status vocab_resize(hbi_vocabulary *vocab) {
-    size_t new_cap = vocab->table_capacity * 2u;
-    hbi_vocab_entry *new_table = (hbi_vocab_entry *)hbi_alloc(
-        vocab->allocator, new_cap * sizeof(hbi_vocab_entry), 0, HBI_MEM_GENERAL);
-    if (!new_table) {
-        return HBI_ERR_SET(HBI_ERR_OOM, 0, "vocabulary resize failed");
-    }
-    memset(new_table, 0, new_cap * sizeof(hbi_vocab_entry));
-    for (size_t i = 0u; i < vocab->table_capacity; i++) {
-        if (!vocab->table[i].occupied) {
-            continue;
-        }
-        size_t idx = vocab_hash(vocab->table[i].text, new_cap);
-        for (size_t j = 0u; j < new_cap; j++) {
-            size_t slot = (idx + j) & (new_cap - 1u);
-            if (!new_table[slot].occupied) {
-                new_table[slot] = vocab->table[i];
-                break;
-            }
+static void insert_text_slot(size_t *slots, size_t cap, const hbi_vocab_entry *entries,
+                             size_t eidx) {
+    size_t idx = vocab_hash_text(entries[eidx].text, entries[eidx].text_len, cap);
+    for (size_t i = 0u; i < cap; i++) {
+        size_t slot = (idx + i) & (cap - 1u);
+        if (slots[slot] == 0u) {
+            slots[slot] = eidx + 1u;
+            return;
         }
     }
-    hbi_free(vocab->allocator, vocab->table);
-    vocab->table = new_table;
+}
+
+static void insert_id_slot(size_t *slots, size_t cap, hbi_token_id id, size_t eidx) {
+    size_t idx = vocab_hash_id(id, cap);
+    for (size_t i = 0u; i < cap; i++) {
+        size_t slot = (idx + i) & (cap - 1u);
+        if (slots[slot] == 0u) {
+            slots[slot] = eidx + 1u;
+            return;
+        }
+    }
+}
+
+static hbi_status vocab_rehash(hbi_vocabulary *vocab, size_t new_cap) {
+    size_t *new_text = (size_t *)hbi_alloc(vocab->allocator, new_cap * sizeof(size_t), 0,
+                                           HBI_MEM_GENERAL);
+    size_t *new_id =
+        (size_t *)hbi_alloc(vocab->allocator, new_cap * sizeof(size_t), 0, HBI_MEM_GENERAL);
+    if (!new_text || !new_id) {
+        hbi_free(vocab->allocator, new_text);
+        hbi_free(vocab->allocator, new_id);
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "vocabulary rehash failed");
+    }
+    memset(new_text, 0, new_cap * sizeof(size_t));
+    memset(new_id, 0, new_cap * sizeof(size_t));
+
+    for (uint32_t i = 0u; i < vocab->count; i++) {
+        insert_text_slot(new_text, new_cap, vocab->entries, i);
+        insert_id_slot(new_id, new_cap, vocab->entries[i].id, i);
+    }
+
+    hbi_free(vocab->allocator, vocab->text_slots);
+    hbi_free(vocab->allocator, vocab->id_slots);
+    vocab->text_slots = new_text;
+    vocab->id_slots = new_id;
     vocab->table_capacity = new_cap;
     return HBI_OK;
 }
@@ -369,48 +448,63 @@ hbi_status hbi_vocabulary_add(hbi_vocabulary *vocab, const char *text, hbi_token
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "NULL vocab or text");
     }
     size_t text_len = strlen(text);
-    if (text_len == 0u || text_len >= HBI_TOKEN_TEXT_MAX) {
-        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "empty or too-long token text");
+    if (text_len == 0u) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "empty token text");
     }
-    /* Check for duplicate ID. */
+
     size_t existing = vocab_find_by_id(vocab, id);
-    if (existing < vocab->table_capacity) {
-        if (strcmp(vocab->table[existing].text, text) != 0) {
+    if (existing < vocab->count) {
+        if (vocab->entries[existing].text_len != text_len ||
+            memcmp(vocab->entries[existing].text, text, text_len) != 0) {
             return HBI_ERR_SET(HBI_ERR_STATE, 0, "duplicate token ID with different text");
         }
-        return HBI_OK; /* exact duplicate — idempotent */
+        return HBI_OK;
     }
-    /* Check for duplicate text. */
-    size_t text_slot = vocab_find_slot(vocab, text);
-    if (text_slot < vocab->table_capacity) {
-        if (vocab->table[text_slot].id != id) {
+
+    size_t text_idx = vocab_find_by_text(vocab, text, text_len);
+    if (text_idx < vocab->count) {
+        if (vocab->entries[text_idx].id != id) {
             return HBI_ERR_SET(HBI_ERR_STATE, 0, "duplicate token text with different ID");
         }
-        return HBI_OK; /* exact duplicate */
+        return HBI_OK;
     }
-    /* Grow if load factor > 0.7. */
-    if ((size_t)vocab->count * 10u > vocab->table_capacity * 7u) {
-        hbi_status st = vocab_resize(vocab);
+
+    if ((size_t)vocab->count == vocab->entry_capacity) {
+        size_t new_ecap = vocab->entry_capacity * 2u;
+        hbi_vocab_entry *new_entries = (hbi_vocab_entry *)hbi_realloc(
+            vocab->allocator, vocab->entries, new_ecap * sizeof(hbi_vocab_entry), 0,
+            HBI_MEM_GENERAL);
+        if (!new_entries) {
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "vocabulary entries grow failed");
+        }
+        vocab->entries = new_entries;
+        vocab->entry_capacity = new_ecap;
+    }
+
+    if ((size_t)vocab->count * 10u > vocab->table_capacity * 6u) {
+        hbi_status st = vocab_rehash(vocab, vocab->table_capacity * 2u);
         if (st != HBI_OK) {
             return st;
         }
     }
-    /* Insert. */
-    size_t idx = vocab_hash(text, vocab->table_capacity);
-    for (size_t i = 0u; i < vocab->table_capacity; i++) {
-        size_t slot = (idx + i) & (vocab->table_capacity - 1u);
-        if (!vocab->table[slot].occupied) {
-            memset(&vocab->table[slot], 0, sizeof(hbi_vocab_entry));
-            memcpy(vocab->table[slot].text, text, text_len + 1u);
-            vocab->table[slot].id = id;
-            vocab->table[slot].occupied = true;
-            vocab->table[slot].is_special = false;
-            vocab->table[slot].special_type = HBI_SPECIAL_UNKNOWN;
-            vocab->count++;
-            return HBI_OK;
-        }
+
+    const char *interned = vocab_intern_string(vocab, text, text_len);
+    if (!interned) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "vocabulary string alloc failed");
     }
-    return HBI_ERR_SET(HBI_ERR_STATE, 0, "vocabulary table full (unexpected)");
+
+    uint32_t eidx = vocab->count;
+    hbi_vocab_entry *ent = &vocab->entries[eidx];
+    ent->text = interned;
+    ent->text_len = (uint32_t)text_len;
+    ent->id = id;
+    ent->is_special = false;
+    ent->special_type = HBI_SPECIAL_UNKNOWN;
+    vocab->count++;
+
+    insert_text_slot(vocab->text_slots, vocab->table_capacity, vocab->entries, eidx);
+    insert_id_slot(vocab->id_slots, vocab->table_capacity, id, eidx);
+    return HBI_OK;
 }
 
 hbi_status hbi_vocabulary_set_special(hbi_vocabulary *vocab, hbi_token_id id,
@@ -418,12 +512,12 @@ hbi_status hbi_vocabulary_set_special(hbi_vocabulary *vocab, hbi_token_id id,
     if (!vocab || type < HBI_SPECIAL_UNKNOWN || type >= HBI_SPECIAL_COUNT) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "NULL vocab or invalid special type");
     }
-    size_t slot = vocab_find_by_id(vocab, id);
-    if (slot >= vocab->table_capacity) {
+    size_t eidx = vocab_find_by_id(vocab, id);
+    if (eidx >= vocab->count) {
         return HBI_ERR_SET(HBI_ERR_NOT_FOUND, 0, "token ID not in vocabulary");
     }
-    vocab->table[slot].is_special = true;
-    vocab->table[slot].special_type = type;
+    vocab->entries[eidx].is_special = true;
+    vocab->entries[eidx].special_type = type;
     vocab->special_ids[type] = id;
     return HBI_OK;
 }
@@ -432,22 +526,22 @@ hbi_token_id hbi_vocabulary_lookup(const hbi_vocabulary *vocab, const char *text
     if (!vocab || !text) {
         return HBI_TOKEN_INVALID_ID;
     }
-    size_t slot = vocab_find_slot(vocab, text);
-    if (slot >= vocab->table_capacity) {
+    size_t eidx = vocab_find_by_text(vocab, text, strlen(text));
+    if (eidx >= vocab->count) {
         return HBI_TOKEN_INVALID_ID;
     }
-    return vocab->table[slot].id;
+    return vocab->entries[eidx].id;
 }
 
 const char *hbi_vocabulary_text(const hbi_vocabulary *vocab, hbi_token_id id) {
     if (!vocab) {
         return NULL;
     }
-    size_t slot = vocab_find_by_id(vocab, id);
-    if (slot >= vocab->table_capacity) {
+    size_t eidx = vocab_find_by_id(vocab, id);
+    if (eidx >= vocab->count) {
         return NULL;
     }
-    return vocab->table[slot].text;
+    return vocab->entries[eidx].text;
 }
 
 uint32_t hbi_vocabulary_size(const hbi_vocabulary *vocab) {
@@ -458,11 +552,11 @@ bool hbi_vocabulary_is_special(const hbi_vocabulary *vocab, hbi_token_id id) {
     if (!vocab) {
         return false;
     }
-    size_t slot = vocab_find_by_id(vocab, id);
-    if (slot >= vocab->table_capacity) {
+    size_t eidx = vocab_find_by_id(vocab, id);
+    if (eidx >= vocab->count) {
         return false;
     }
-    return vocab->table[slot].is_special;
+    return vocab->entries[eidx].is_special;
 }
 
 hbi_token_id hbi_vocabulary_special_id(const hbi_vocabulary *vocab, hbi_special_token_type type) {
@@ -476,18 +570,13 @@ hbi_status hbi_vocabulary_validate(const hbi_vocabulary *vocab) {
     if (!vocab) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "NULL vocabulary");
     }
-    /* Check for well-formed UTF-8 in all token texts. */
-    for (size_t i = 0u; i < vocab->table_capacity; i++) {
-        if (!vocab->table[i].occupied) {
-            continue;
-        }
-        if (!hbi_utf8_validate((const uint8_t *)vocab->table[i].text,
-                               strlen(vocab->table[i].text))) {
+    for (uint32_t i = 0u; i < vocab->count; i++) {
+        if (!hbi_utf8_validate((const uint8_t *)vocab->entries[i].text,
+                               vocab->entries[i].text_len)) {
             return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "invalid UTF-8 in token '%s'",
-                                vocab->table[i].text);
+                                vocab->entries[i].text);
         }
     }
-    /* Unknown token should be configured. */
     if (vocab->special_ids[HBI_SPECIAL_UNKNOWN] == HBI_TOKEN_INVALID_ID) {
         return HBI_ERR_SET(HBI_ERR_STATE, 0, "vocabulary missing unknown token");
     }

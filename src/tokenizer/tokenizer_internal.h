@@ -29,22 +29,33 @@ struct hbi_token_sequence {
     hbi_allocator *allocator;
 };
 
-/* ── Vocabulary entry ─────────────────────────────────────────────────────── */
+/* ── Vocabulary entry & storage ───────────────────────────────────────────── */
+
+typedef struct hbi_vocab_string_chunk {
+    struct hbi_vocab_string_chunk *next;
+    size_t cap;
+    size_t used;
+    char data[];
+} hbi_vocab_string_chunk;
 
 typedef struct hbi_vocab_entry {
-    char text[HBI_TOKEN_TEXT_MAX]; /* token text (UTF-8, NUL-terminated) */
-    hbi_token_id id;               /* token ID */
-    bool occupied;                 /* hash-table slot is in use */
-    bool is_special;               /* this token is a special token */
+    const char *text; /* interned in string pool (UTF-8, NUL-terminated) */
+    uint32_t text_len;
+    hbi_token_id id;
+    bool is_special;
     hbi_special_token_type special_type;
 } hbi_vocab_entry;
 
 /* ── Vocabulary ───────────────────────────────────────────────────────────── */
 
 struct hbi_vocabulary {
-    hbi_vocab_entry *table;                      /* open-addressing hash table */
-    size_t table_capacity;                       /* number of slots (power of 2) */
+    hbi_vocab_entry *entries;                    /* dense array [0..count-1] */
+    size_t entry_capacity;                       /* capacity of entries array */
+    size_t *text_slots;                          /* open-addressing text->(idx+1) */
+    size_t *id_slots;                            /* open-addressing id->(idx+1) */
+    size_t table_capacity;                       /* hash slots (power of 2) */
     uint32_t count;                              /* number of entries */
+    hbi_vocab_string_chunk *str_head;            /* arena blocks for token text */
     hbi_token_id special_ids[HBI_SPECIAL_COUNT]; /* special token ID per type */
     hbi_allocator *allocator;
 };

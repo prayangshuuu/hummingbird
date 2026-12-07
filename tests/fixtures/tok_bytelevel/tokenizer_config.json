@@ -1,0 +1,8 @@
+{
+  "bos_token": "<|bos|>",
+  "eos_token": "<|endoftext|>",
+  "unk_token": "<|unk|>",
+  "add_bos_token": false,
+  "add_eos_token": false,
+  "chat_template": "{% for m in messages %}{{ m['role'] + ': ' + m['content'] + '\n' }}{% endfor %}"
+}
