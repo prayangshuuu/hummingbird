@@ -83,6 +83,9 @@ struct hbi_tokenizer_manager {
     _Atomic uint64_t encode_calls;
     _Atomic uint64_t decode_calls;
 
+    void *private_cache;
+    void (*private_cache_destroy)(void *);
+
     bool initialized; /* lifecycle guard */
 };
 

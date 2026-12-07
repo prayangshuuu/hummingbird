@@ -226,9 +226,47 @@ def build_tok_bytelevel() -> dict[str, bytes]:
         "chat_template": "{% for m in messages %}{{ m['role'] + ': ' + m['content'] + '\n' }}{% endfor %}",
     }
 
+    # Pure-Python byte-level BPE (whole-chunk baseline for PROMT 16)
+    merge_ranks: dict[tuple[str, str], int] = {}
+    for rank, m in enumerate(merges):
+        a, b = m.split(" ")
+        merge_ranks[(a, b)] = rank
+
+    def py_bpe_encode_chunk(text: str) -> list[int]:
+        raw = text.encode("utf-8")
+        if not raw:
+            return []
+        syms = [b2u[b] for b in raw]
+        while len(syms) >= 2:
+            best_rank = None
+            best_idx = -1
+            for i in range(len(syms) - 1):
+                r = merge_ranks.get((syms[i], syms[i + 1]))
+                if r is not None and (best_rank is None or r < best_rank):
+                    best_rank = r
+                    best_idx = i
+            if best_rank is None:
+                break
+            syms = syms[:best_idx] + [syms[best_idx] + syms[best_idx + 1]] + syms[best_idx + 2 :]
+        return [vocab[s] for s in syms]
+
+    test_strings = [
+        "hello",
+        "hello world",
+        "the cat and the dog",
+        "python 00123?!",
+        "café",
+        "中文",
+        "😀🎉",
+        "hello 中文 😀 and the cats!",
+        "    \n\n",
+    ]
+    expected_cases = [{"text": s, "ids": py_bpe_encode_chunk(s)} for s in test_strings]
+
     return {
         "tokenizer.json": (json.dumps(tok_json, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
         "tokenizer_config.json": (json.dumps(tok_cfg, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+        "expected.json": (json.dumps({"cases": expected_cases}, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
     }
 
 

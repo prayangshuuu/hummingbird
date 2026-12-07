@@ -3,9 +3,11 @@
 #include "tokenizer/tokenizer_hf.h"
 
 #include "hbi_test.h"
+#include "json/json.h"
 #include "platform/platform.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ── Helper ───────────────────────────────────────────────────────────────── */
@@ -747,6 +749,206 @@ static void test_hf_load_metaspace_and_unsupported(void) {
     remove(tmp);
 }
 
+static void test_bpe_expected_cases(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+
+    /* Verify "hf_bpe" vtable registers cleanly into tokenizer registry. */
+    hbi_tokenizer_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_bpe_register(), HBI_OK);
+    HBI_CHECK(hbi_tokenizer_find("hf_bpe") != NULL);
+
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load("tests/fixtures/tok_bytelevel", alloc, &spec), HBI_OK);
+    hbi_tokenizer_manager *mgr = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(spec, alloc, &mgr), HBI_OK);
+
+    hbi_file_map *map = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_map_open(&map, "tests/fixtures/tok_bytelevel/expected.json"), HBI_OK);
+    hbi_json_value *root = NULL;
+    HBI_CHECK_EQ_INT(
+        hbi_json_parse((const char *)hbi_file_map_data(map), hbi_file_map_size(map), alloc, &root),
+        HBI_OK);
+    hbi_file_map_close(map);
+
+    const hbi_json_value *cases = hbi_json_object_get(root, "cases");
+    HBI_CHECK(hbi_json_is_array(cases));
+    size_t n_cases = hbi_json_array_count(cases);
+    HBI_CHECK(n_cases > 0);
+
+    hbi_token_sequence *seq = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq, alloc), HBI_OK);
+
+    for (size_t i = 0; i < n_cases; i++) {
+        const hbi_json_value *c = hbi_json_array_at(cases, i);
+        const char *text = hbi_json_as_string(hbi_json_object_get(c, "text"));
+        const hbi_json_value *jids = hbi_json_object_get(c, "ids");
+        HBI_CHECK(text != NULL && hbi_json_is_array(jids));
+
+        hbi_token_sequence_clear(seq);
+        HBI_CHECK_EQ_INT(hbi_tokenizer_manager_encode(mgr, text, strlen(text), seq), HBI_OK);
+
+        size_t exp_len = hbi_json_array_count(jids);
+        HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), (int)exp_len);
+        for (size_t j = 0; j < exp_len; j++) {
+            int64_t eid = 0;
+            HBI_CHECK_EQ_INT(hbi_json_as_int(hbi_json_array_at(jids, j), &eid), HBI_OK);
+            HBI_CHECK_EQ_INT(hbi_token_sequence_get(seq, (uint32_t)j), (hbi_token_id)eid);
+        }
+
+        char dec_buf[512];
+        size_t dec_len = 0;
+        HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode(mgr, hbi_token_sequence_data(seq),
+                                                      hbi_token_sequence_count(seq), dec_buf,
+                                                      sizeof(dec_buf), &dec_len),
+                         HBI_OK);
+        HBI_CHECK_EQ_INT((int)dec_len, (int)strlen(text));
+        HBI_CHECK_STR_EQ(dec_buf, text);
+    }
+
+    hbi_token_sequence_destroy(seq);
+    hbi_json_free(root, alloc);
+    hbi_tokenizer_manager_destroy(mgr);
+    hbi_hf_tokenizer_spec_destroy(spec);
+    hbi_tokenizer_registry_clear();
+}
+
+static void test_bpe_ignore_merges_and_skip_special(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    const char *tmp = HB_TEST_TMP_DIR "/tok_ignore_merges.json";
+    /* When ignore_merges=true and chunk "abc" exists in vocab (id 3), emit [3] directly even
+     * without merges producing it cleanly, whereas decode respects skip_special. */
+    FILE *f = fopen(tmp, "wb");
+    HBI_CHECK(f != NULL);
+    const char *json =
+        "{\"added_tokens\":[{\"id\":4,\"content\":\"<|bos|>\",\"special\":true,\"lstrip\":false,"
+        "\"rstrip\":false,\"normalized\":false,\"single_word\":false}],"
+        "\"normalizer\":null,\"pre_tokenizer\":null,\"post_processor\":null,\"decoder\":null,"
+        "\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,"
+        "\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"abc\":3,\"ab\":5},\"merges\":[\"a b\"]}}";
+    HBI_CHECK(fwrite(json, 1, strlen(json), f) == strlen(json));
+    fclose(f);
+
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_OK);
+    HBI_CHECK(spec->ignore_merges);
+
+    hbi_token_sequence *seq = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq, alloc), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_bpe_encode_chunk(spec, (const uint8_t *)"abc", 3, NULL, seq), HBI_OK);
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), 1);
+    HBI_CHECK_EQ_INT(hbi_token_sequence_get(seq, 0), 3u);
+
+    hbi_token_id ids[] = {4u, 3u};
+    char buf[64];
+    size_t len = 0;
+    HBI_CHECK_EQ_INT(hbi_bpe_decode(spec, ids, 2, false, buf, sizeof(buf), &len), HBI_OK);
+    HBI_CHECK_STR_EQ(buf, "<|bos|>abc");
+    HBI_CHECK_EQ_INT(hbi_bpe_decode(spec, ids, 2, true, buf, sizeof(buf), &len), HBI_OK);
+    HBI_CHECK_STR_EQ(buf, "abc");
+
+    hbi_token_sequence_destroy(seq);
+    hbi_hf_tokenizer_spec_destroy(spec);
+    remove(tmp);
+}
+
+static uint64_t splitmix64_next(uint64_t *state) {
+    *state += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = *state;
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31u);
+}
+
+static void test_bpe_utf8_roundtrip_1000(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load("tests/fixtures/tok_bytelevel", alloc, &spec), HBI_OK);
+    hbi_tokenizer_manager *mgr = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(spec, alloc, &mgr), HBI_OK);
+
+    hbi_token_sequence *seq = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq, alloc), HBI_OK);
+
+    uint64_t seed = 20261208ULL;
+    char input[256];
+    char decoded[512];
+
+    for (int trial = 0; trial < 1000; trial++) {
+        uint32_t n_cp = (uint32_t)(splitmix64_next(&seed) % 40u) + 1u;
+        size_t pos = 0;
+        for (uint32_t k = 0; k < n_cp && pos + 5u < sizeof(input); k++) {
+            uint64_t r = splitmix64_next(&seed);
+            uint32_t cp = 0;
+            switch (r % 4u) {
+            case 0: /* Printable ASCII + whitespace */
+                cp = (uint32_t)(0x20u + (r >> 8u) % 95u);
+                break;
+            case 1: /* 2-byte UTF-8 Latin/Greek */
+                cp = (uint32_t)(0x00A1u + (r >> 8u) % 256u);
+                break;
+            case 2: /* 3-byte UTF-8 CJK */
+                cp = (uint32_t)(0x4E00u + (r >> 8u) % 4096u);
+                break;
+            default: /* 4-byte UTF-8 Emoji */
+                cp = (uint32_t)(0x1F600u + (r >> 8u) % 64u);
+                break;
+            }
+            pos += hbi_utf8_encode(cp, (uint8_t *)input + pos);
+        }
+        input[pos] = '\0';
+
+        hbi_token_sequence_clear(seq);
+        HBI_CHECK_EQ_INT(hbi_tokenizer_manager_encode(mgr, input, pos, seq), HBI_OK);
+        size_t dec_len = 0;
+        HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode(mgr, hbi_token_sequence_data(seq),
+                                                      hbi_token_sequence_count(seq), decoded,
+                                                      sizeof(decoded), &dec_len),
+                         HBI_OK);
+        HBI_CHECK_EQ_INT((int)dec_len, (int)pos);
+        HBI_CHECK(memcmp(decoded, input, pos) == 0);
+    }
+
+    hbi_token_sequence_destroy(seq);
+    hbi_tokenizer_manager_destroy(mgr);
+    hbi_hf_tokenizer_spec_destroy(spec);
+}
+
+static void test_bpe_throughput_1mb(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load("tests/fixtures/tok_bytelevel", alloc, &spec), HBI_OK);
+    hbi_hf_bpe_cache *cache = NULL;
+    HBI_CHECK_EQ_INT(hbi_bpe_cache_create(alloc, &cache), HBI_OK);
+
+    const char *sample_chunks[] = {"hello", " world", " the", " cat", " and", " python", " 00123"};
+    size_t target_bytes = 1024u * 1024u;
+    size_t encoded_bytes = 0u;
+    uint64_t total_tokens = 0u;
+
+    hbi_token_sequence *seq = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq, alloc), HBI_OK);
+
+    uint64_t t0 = hbi_time_monotonic_ns();
+    size_t idx = 0u;
+    while (encoded_bytes < target_bytes) {
+        const char *c = sample_chunks[idx % (sizeof(sample_chunks) / sizeof(sample_chunks[0]))];
+        size_t clen = strlen(c);
+        hbi_token_sequence_clear(seq);
+        HBI_CHECK_EQ_INT(hbi_bpe_encode_chunk(spec, (const uint8_t *)c, clen, cache, seq), HBI_OK);
+        encoded_bytes += clen;
+        total_tokens += hbi_token_sequence_count(seq);
+        idx++;
+    }
+    uint64_t elapsed_ms = (hbi_time_monotonic_ns() - t0) / 1000000ULL;
+    HBI_CHECK(total_tokens > 0u);
+    printf("  [bpe-1mb] encoded %zu bytes (%llu tokens) in %llu ms\n", encoded_bytes,
+           (unsigned long long)total_tokens, (unsigned long long)elapsed_ms);
+
+    hbi_token_sequence_destroy(seq);
+    hbi_bpe_cache_destroy(cache);
+    hbi_hf_tokenizer_spec_destroy(spec);
+}
+
 /* ── main ─────────────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -800,6 +1002,12 @@ int main(void) {
     HBI_RUN(test_hf_load_tok_bytelevel);
     HBI_RUN(test_hf_load_tok_spm);
     HBI_RUN(test_hf_load_metaspace_and_unsupported);
+
+    /* PROMT 16: byte-level BPE encode/decode core. */
+    HBI_RUN(test_bpe_expected_cases);
+    HBI_RUN(test_bpe_ignore_merges_and_skip_special);
+    HBI_RUN(test_bpe_utf8_roundtrip_1000);
+    HBI_RUN(test_bpe_throughput_1mb);
 
     return HBI_TEST_END();
 }

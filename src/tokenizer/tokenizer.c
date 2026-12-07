@@ -745,6 +745,10 @@ void hbi_tokenizer_manager_destroy(hbi_tokenizer_manager *manager) {
     if (!manager) {
         return;
     }
+    if (manager->private_cache && manager->private_cache_destroy) {
+        manager->private_cache_destroy(manager->private_cache);
+        manager->private_cache = NULL;
+    }
     hbi_free(manager->allocator, manager);
 }
 

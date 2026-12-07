@@ -102,7 +102,15 @@ typedef struct hbi_bpe_merge_entry {
     bool occupied;
 } hbi_bpe_merge_entry;
 
-typedef struct hbi_hf_tokenizer_spec {
+typedef struct hbi_hf_tokenizer_spec hbi_hf_tokenizer_spec;
+
+typedef struct hbi_hf_tokenizer_vtable {
+    hbi_tokenizer vtable;
+    const hbi_hf_tokenizer_spec *spec;
+} hbi_hf_tokenizer_vtable;
+
+struct hbi_hf_tokenizer_spec {
+    hbi_hf_tokenizer_vtable bpe_handle;
     hbi_allocator *allocator;
     hbi_vocabulary *vocab;
 
@@ -140,7 +148,9 @@ typedef struct hbi_hf_tokenizer_spec {
     bool cfg_add_bos_token;
     bool cfg_add_eos_token;
     char *chat_template;
-} hbi_hf_tokenizer_spec;
+};
+
+typedef struct hbi_hf_bpe_cache hbi_hf_bpe_cache;
 
 /* Load tokenizer.json (and sibling tokenizer_config.json if present) from a model
  * directory or direct tokenizer.json file path. */
@@ -153,6 +163,32 @@ void hbi_hf_tokenizer_spec_destroy(hbi_hf_tokenizer_spec *spec);
 /* Look up merge rank and resulting token ID for adjacent pair (id_a, id_b). */
 bool hbi_hf_merge_lookup(const hbi_hf_tokenizer_spec *spec, uint32_t id_a, uint32_t id_b,
                          uint32_t *out_rank, uint32_t *out_merged_id);
+
+/* Register / retrieve the global "hf_bpe" tokenizer vtable. */
+hbi_status hbi_tokenizer_hf_bpe_register(void);
+const hbi_tokenizer *hbi_tokenizer_hf_bpe_get(void);
+
+/* Create a tokenizer manager bound to a loaded hbi_hf_tokenizer_spec.
+ * `spec` is borrowed and must outlive the returned manager. */
+hbi_status hbi_tokenizer_hf_manager_create(const hbi_hf_tokenizer_spec *spec,
+                                         hbi_allocator *allocator,
+                                         hbi_tokenizer_manager **out_mgr);
+
+/* Optional bounded chunk cache for fast repeated chunk encoding. */
+hbi_status hbi_bpe_cache_create(hbi_allocator *allocator, hbi_hf_bpe_cache **out);
+void hbi_bpe_cache_destroy(hbi_hf_bpe_cache *cache);
+
+/* Encode a single raw UTF-8 chunk via GPT-2 byte-level BPE (O(n log n) min-heap merges). */
+hbi_status hbi_bpe_encode_chunk(const hbi_hf_tokenizer_spec *spec, const uint8_t *chunk, size_t len,
+                                hbi_hf_bpe_cache *cache, hbi_token_sequence *out_ids);
+
+/* Decode byte-level BPE token IDs back to UTF-8 text. */
+hbi_status hbi_bpe_decode(const hbi_hf_tokenizer_spec *spec, const hbi_token_id *tokens,
+                          uint32_t token_count, bool skip_special, char *out_text,
+                          size_t out_capacity, size_t *out_len);
+
+/* Exposed for internal initialization by tokenizer_hf_load. */
+hbi_status hbi_hf_bpe_init_handle(hbi_hf_tokenizer_spec *spec);
 
 #ifdef __cplusplus
 }

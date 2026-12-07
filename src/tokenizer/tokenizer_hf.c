@@ -857,5 +857,5 @@ hbi_status hbi_tokenizer_hf_load(const char *path_or_dir, hbi_allocator *allocat
     }
 
     *out = spec;
-    return HBI_OK;
+    return hbi_hf_bpe_init_handle(spec);
 }
