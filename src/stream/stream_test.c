@@ -30,13 +30,11 @@ static hbi_status failing_read_tensor_data(const char *path, const hbi_tensor_en
 
 static void test_engine_lifecycle(void) {
     hbi_stream_engine *engine = NULL;
-    HBI_CHECK_EQ_INT(
-        hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, NULL),
-        HBI_ERR_INVALID_ARG);
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, NULL),
+                     HBI_ERR_INVALID_ARG);
 
-    HBI_CHECK_EQ_INT(
-        hbi_stream_engine_create(4096, 1024, HB_CACHE_POLICY_LRU, NULL, &engine),
-        HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 1024, HB_CACHE_POLICY_LRU, NULL, &engine),
+                     HBI_OK);
     HBI_CHECK(engine != NULL);
 
     hbi_stream_stats_t stats = hbi_stream_get_stats(engine);
@@ -50,9 +48,7 @@ static void test_engine_lifecycle(void) {
 
 static void test_register_and_lookup(void) {
     hbi_stream_engine *engine = NULL;
-    HBI_CHECK_EQ_INT(
-        hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine),
-        HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine), HBI_OK);
 
     hbi_shape shape;
     HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){4}, 1), HBI_OK);
@@ -81,9 +77,7 @@ static void test_register_and_lookup(void) {
 
 static void test_pin_unpin(void) {
     hbi_stream_engine *engine = NULL;
-    HBI_CHECK_EQ_INT(
-        hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine),
-        HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine), HBI_OK);
 
     hbi_shape shape;
     HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){4}, 1), HBI_OK);
@@ -118,9 +112,7 @@ static void test_pin_unpin(void) {
 
 static void test_evict_lru(void) {
     hbi_stream_engine *engine = NULL;
-    HBI_CHECK_EQ_INT(
-        hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine),
-        HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine), HBI_OK);
 
     hbi_shape shape;
     HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){4}, 1), HBI_OK);
@@ -161,9 +153,7 @@ static void test_prefetch_and_await(void) {
     HBI_CHECK_EQ_INT(hbi_threadpool_create(&pool, 1, 8), HBI_OK);
 
     hbi_stream_engine *engine = NULL;
-    HBI_CHECK_EQ_INT(
-        hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, pool, &engine),
-        HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, pool, &engine), HBI_OK);
 
     hbi_shape shape;
     HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){16}, 1), HBI_OK);
@@ -215,8 +205,7 @@ static void test_prefetch_and_await(void) {
 
 static void test_prefetch_null_io_pool_fails_cleanly(void) {
     hbi_stream_engine *engine = NULL;
-    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine),
-                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine), HBI_OK);
 
     hbi_shape shape;
     HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){16}, 1), HBI_OK);
@@ -257,8 +246,7 @@ static void test_read_failure_marks_error_and_await_fails(void) {
     HBI_CHECK_EQ_INT(hbi_threadpool_create(&pool, 1, 8), HBI_OK);
 
     hbi_stream_engine *engine = NULL;
-    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, pool, &engine),
-                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, pool, &engine), HBI_OK);
 
     hbi_shape shape;
     HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){16}, 1), HBI_OK);
@@ -303,8 +291,7 @@ static void test_destroy_resident_block_frees_ram_ptr(void) {
     HBI_CHECK_EQ_INT(hbi_threadpool_create(&pool, 1, 8), HBI_OK);
 
     hbi_stream_engine *engine = NULL;
-    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, pool, &engine),
-                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, pool, &engine), HBI_OK);
 
     hbi_shape shape;
     HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){16}, 1), HBI_OK);

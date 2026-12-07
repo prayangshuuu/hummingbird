@@ -125,7 +125,8 @@ hbi_status hbi_runtime_generate(hbi_runtime_session *s, const char *prompt,
     uint32_t max_new = s->config.max_new_tokens ? s->config.max_new_tokens : 128u;
     uint32_t max_toks = n_prompt + max_new;
 
-    uint32_t attn_heads = s->descriptor.num_attention_heads ? s->descriptor.num_attention_heads : 1u;
+    uint32_t attn_heads =
+        s->descriptor.num_attention_heads ? s->descriptor.num_attention_heads : 1u;
     uint32_t kv_heads = s->descriptor.num_kv_heads ? s->descriptor.num_kv_heads : attn_heads;
     uint32_t hidden = s->descriptor.hidden_size ? s->descriptor.hidden_size : 64u;
     uint32_t head_dim = hidden / attn_heads;

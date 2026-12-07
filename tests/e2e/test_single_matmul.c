@@ -1,7 +1,7 @@
 /* test_single_matmul.c — honest single-matmul E2E smoke test.
  *
- * Loads tests/fixtures/single_matmul/model.safetensors, constructs a single-matmul graph, compiles a
- * schedule + memory plan, runs the CPU executor, and verifies greedy argmax.
+ * Loads tests/fixtures/single_matmul/model.safetensors, constructs a single-matmul graph, compiles
+ * a schedule + memory plan, runs the CPU executor, and verifies greedy argmax.
  */
 #include "executor/executor_internal.h"
 #include "graph/graph.h"
@@ -27,8 +27,8 @@ hbi_status hbi_format_safetensors_register(void);
         if (_st != HBI_OK) {                                                                       \
             char _ebuf[256];                                                                       \
             hbi_error_format(_ebuf, sizeof(_ebuf));                                                \
-            fprintf(stderr, "E2E FAIL at %s:%d (%s): status=%d (%s)\n", __FILE__, __LINE__,        \
-                    #expr, (int)_st, _ebuf);                                                       \
+            fprintf(stderr, "E2E FAIL at %s:%d (%s): status=%d (%s)\n", __FILE__, __LINE__, #expr, \
+                    (int)_st, _ebuf);                                                              \
             return 1;                                                                              \
         }                                                                                          \
     } while (0)
@@ -53,9 +53,8 @@ int main(void) {
     hbi_allocator *alloc = hbi_allocator_system();
 
     static const char *model_path = "tests/fixtures/single_matmul/model.safetensors";
-    hbi_load_options opts = {.model_path = model_path,
-                             .format_hint = HBI_MODEL_FORMAT_SAFETENSORS,
-                             .flags = 0};
+    hbi_load_options opts = {
+        .model_path = model_path, .format_hint = HBI_MODEL_FORMAT_SAFETENSORS, .flags = 0};
     hbi_load_session *model_session = NULL;
     E2E_CHECK_OK(hbi_model_load(&opts, alloc, &model_session));
 
@@ -86,10 +85,10 @@ int main(void) {
         return 1;
     }
 
-    E2E_CHECK_OK(model_session->handler->read_tensor_data(model_path, e_tok, tok_data,
-                                                          e_tok->byte_size));
-    E2E_CHECK_OK(model_session->handler->read_tensor_data(model_path, e_lm, lm_data,
-                                                          e_lm->byte_size));
+    E2E_CHECK_OK(
+        model_session->handler->read_tensor_data(model_path, e_tok, tok_data, e_tok->byte_size));
+    E2E_CHECK_OK(
+        model_session->handler->read_tensor_data(model_path, e_lm, lm_data, e_lm->byte_size));
 
     /* The single_matmul fixture stores lm_head in [out, in] layout with lm_head[1, 0] = 10.0,
      * while HBI_KERNEL_OP_MATMUL computes [M, K] x [K, N] without transposing B.
@@ -179,10 +178,9 @@ int main(void) {
                     fprintf(stderr, "Planned allocation overflow for value %u\n", i);
                     return 1;
                 }
-                E2E_CHECK_OK(hbi_tensor_wrap(t, v->dtype, &v->shape,
-                                             (char *)ctx->pools[alloc_res.pool_id] +
-                                                 alloc_res.offset,
-                                             nbytes));
+                E2E_CHECK_OK(hbi_tensor_wrap(
+                    t, v->dtype, &v->shape,
+                    (char *)ctx->pools[alloc_res.pool_id] + alloc_res.offset, nbytes));
             } else {
                 void *data = calloc(1, nbytes);
                 if (!data) {

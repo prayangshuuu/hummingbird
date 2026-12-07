@@ -602,13 +602,15 @@ static int test_tiny_llama_fixture_load(void) {
     ASSERT(emb->shape.rank == 2 && emb->shape.dims[0] == 256 && emb->shape.dims[1] == 64,
            "embed_tokens shape [256, 64]");
 
-    const hbi_tensor_entry *q0 = hbi_model_manifest_find(m, "model.layers.0.self_attn.q_proj.weight");
+    const hbi_tensor_entry *q0 =
+        hbi_model_manifest_find(m, "model.layers.0.self_attn.q_proj.weight");
     ASSERT(q0 != NULL, "find layer 0 q_proj");
     ASSERT(q0->dtype == HBI_DTYPE_FP32, "q_proj dtype FP32");
     ASSERT(q0->shape.rank == 2 && q0->shape.dims[0] == 64 && q0->shape.dims[1] == 64,
            "q_proj shape [64, 64]");
 
-    const hbi_tensor_entry *k0 = hbi_model_manifest_find(m, "model.layers.0.self_attn.k_proj.weight");
+    const hbi_tensor_entry *k0 =
+        hbi_model_manifest_find(m, "model.layers.0.self_attn.k_proj.weight");
     ASSERT(k0 != NULL, "find layer 0 k_proj");
     ASSERT(k0->dtype == HBI_DTYPE_FP32, "k_proj dtype FP32");
     ASSERT(k0->shape.rank == 2 && k0->shape.dims[0] == 32 && k0->shape.dims[1] == 64,
