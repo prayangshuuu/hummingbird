@@ -13,4 +13,5 @@ hb_apply_common(hb_toolinfo)
 
 if(HB_BUILD_TESTS)
     add_test(NAME tool_info COMMAND hb_toolinfo)
+    set_tests_properties(tool_info PROPERTIES LABELS integration)
 endif()

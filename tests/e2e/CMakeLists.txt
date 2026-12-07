@@ -5,10 +5,11 @@
 # PROJECT_CONTEXT). No forward pass exists yet, so the bootstrap registers a
 # single placeholder that proves the e2e harness links the public library.
 
-add_executable(test_e2e_placeholder test_placeholder.c)
-target_link_libraries(test_e2e_placeholder PRIVATE hb_runtime hb_backend_cpu)
-hb_apply_common(test_e2e_placeholder)
+add_executable(test_e2e_single_matmul test_single_matmul.c)
+target_link_libraries(test_e2e_single_matmul PRIVATE hb_runtime hb_backend_cpu)
+hb_apply_common(test_e2e_single_matmul)
 
-add_test(NAME e2e_placeholder 
-         COMMAND test_e2e_placeholder
+add_test(NAME e2e_single_matmul
+         COMMAND test_e2e_single_matmul
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(e2e_single_matmul PROPERTIES LABELS e2e)

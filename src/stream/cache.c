@@ -79,7 +79,7 @@ hbi_status hbi_stream_evict_lru(hbi_stream_engine *engine, size_t needed_size,
     for (size_t i = 0; i < engine->num_blocks; ++i) {
         hbi_stream_block *b = engine->blocks[i];
 
-        if (hbi_mutex_trylock(b->mutex) == HBI_OK) {
+        if (hbi_mutex_trylock(b->mutex)) {
             if (b->status == HB_RESIDENCY_RESIDENT && b->pin_count == 0 &&
                 b->current_tier == tier) {
                 if (b->last_access_tick < oldest_tick) {
@@ -143,7 +143,8 @@ hbi_status hbi_stream_await(hbi_stream_engine *engine, hbi_stream_block *block,
         return HBI_ERR_STATE;
     }
 
-    hbi_stream_cache_record_access(engine, block);
+    block->access_count++;
+    block->last_access_tick = hbi_time_monotonic_ns();
     hbi_status status = hbi_tensor_wrap(out_tensor, block->dtype, &block->shape, block->ram_ptr,
                                         block->entry->byte_size);
 

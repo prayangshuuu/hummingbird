@@ -7,4 +7,5 @@ set_target_properties(hb PROPERTIES OUTPUT_NAME "hb")
 
 if(HB_BUILD_TESTS)
     add_test(NAME cli_version COMMAND hb --version)
+    set_tests_properties(cli_version PROPERTIES LABELS integration)
 endif()

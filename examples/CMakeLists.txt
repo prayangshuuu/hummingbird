@@ -11,4 +11,5 @@ hb_apply_common(example_version)
 
 if(HB_BUILD_TESTS)
     add_test(NAME example_version COMMAND example_version)
+    set_tests_properties(example_version PROPERTIES LABELS integration)
 endif()

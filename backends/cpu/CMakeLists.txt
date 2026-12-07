@@ -25,10 +25,12 @@ if(HB_BUILD_TESTS)
     target_link_libraries(test_backend_cpu PRIVATE hb_backend_cpu)
     hb_apply_common(test_backend_cpu)
     add_test(NAME backend_cpu COMMAND test_backend_cpu)
+    set_tests_properties(backend_cpu PROPERTIES LABELS unit)
 
     # Reference-kernel correctness tests (dispatch vs hand-computed results).
     add_executable(test_backend_cpu_kernels backend_cpu_kernels_test.c)
     target_link_libraries(test_backend_cpu_kernels PRIVATE hb_backend_cpu hb_test_support)
     hb_apply_common(test_backend_cpu_kernels)
     add_test(NAME backend_cpu_kernels COMMAND test_backend_cpu_kernels)
+    set_tests_properties(backend_cpu_kernels PROPERTIES LABELS unit)
 endif()

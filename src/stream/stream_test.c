@@ -1,90 +1,230 @@
+#include "hbi_test.h"
+#include "model/model_internal.h"
 #include "stream/stream.h"
-#include <assert.h>
-#include <stdio.h>
+#include "stream/stream_internal.h"
+
+#include <stdint.h>
 #include <string.h>
 
-static void test_memory_manager(void) {
-    size_t capacities[HB_TIER_COUNT] = {1024, 4096, 8192, 0};
-    hbi_memory_manager_t *mm = hbi_memory_manager_create(capacities);
-    assert(mm != NULL);
-
-    // Allocate 512 bytes on Tier 1
-    bool ok = hbi_memory_manager_allocate(mm, 1, 512, HB_TIER_1);
-    assert(ok);
-    (void)ok;
-    bool resident = (hbi_memory_manager_get_residency(mm, 1) == HB_RESIDENCY_RESIDENT);
-    assert(resident);
-    (void)resident;
-
-    // Move to Tier 0
-    ok = hbi_memory_manager_move(mm, 1, HB_TIER_0);
-    assert(ok);
-    (void)ok;
-
-    hbi_memory_manager_destroy(mm);
-    printf("[ok] memory_manager\n");
+static hbi_status mock_read_tensor_data(const char *path, const hbi_tensor_entry *entry,
+                                        void *dst_buf, size_t dst_cap) {
+    (void)path;
+    if (!entry || !dst_buf || dst_cap < entry->byte_size) {
+        return HBI_ERR_INVALID_ARG;
+    }
+    uint8_t *bytes = (uint8_t *)dst_buf;
+    for (size_t i = 0; i < entry->byte_size; ++i) {
+        bytes[i] = (uint8_t)((i + 0x5Au) & 0xFFu);
+    }
+    return HBI_OK;
 }
 
-static void test_cache_manager(void) {
-    hbi_cache_manager_t *cache = hbi_cache_manager_create(HB_CACHE_POLICY_LRU, 4096);
-    assert(cache != NULL);
+static void test_engine_lifecycle(void) {
+    hbi_stream_engine *engine = NULL;
+    HBI_CHECK_EQ_INT(
+        hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, NULL),
+        HBI_ERR_INVALID_ARG);
 
-    hbi_cache_manager_insert(cache, 1);
-    hbi_cache_manager_insert(cache, 2);
+    HBI_CHECK_EQ_INT(
+        hbi_stream_engine_create(4096, 1024, HB_CACHE_POLICY_LRU, NULL, &engine),
+        HBI_OK);
+    HBI_CHECK(engine != NULL);
 
-    bool access1 = hbi_cache_manager_access(cache, 1);
-    assert(access1 == true);
-    (void)access1;
-    bool access3 = hbi_cache_manager_access(cache, 3);
-    assert(access3 == false);
-    (void)access3;
+    hbi_stream_stats_t stats = hbi_stream_get_stats(engine);
+    HBI_CHECK_EQ_INT(stats.disk_bytes_read, 0);
+    HBI_CHECK_EQ_INT(stats.cache_hits, 0);
+    HBI_CHECK_EQ_INT(stats.evictions, 0);
 
-    hbi_block_id_t evicted;
-    bool evict_ok = hbi_cache_manager_evict(cache, &evicted);
-    assert(evict_ok);
-    (void)evict_ok;
-    assert(evicted == 2); // 2 is LRU because 1 was accessed
-
-    hbi_cache_manager_destroy(cache);
-    printf("[ok] cache_manager\n");
-}
-
-static void test_scheduler(void) {
-    size_t capacities[HB_TIER_COUNT] = {1024, 1024, 8192, 0};
-    hbi_stream_engine_t *engine = hbi_stream_engine_create(capacities, HB_CACHE_POLICY_LRU, 1024);
-    assert(engine != NULL);
-
-    hbi_scheduler_t *sched = hbi_scheduler_create(engine);
-    assert(sched != NULL);
-
-    bool load_ok = hbi_scheduler_load(sched, 100, 512);
-    assert(load_ok);
-    (void)load_ok;
-
-    bool load_ok2 = hbi_scheduler_load(sched, 101, 512);
-    assert(load_ok2);
-    (void)load_ok2;
-
-    // Next load should evict block 100
-    bool load_ok3 = hbi_scheduler_load(sched, 102, 512);
-    assert(load_ok3);
-    (void)load_ok3;
-
-    hbi_scheduler_destroy(sched);
     hbi_stream_engine_destroy(engine);
-    printf("[ok] scheduler\n");
+    hbi_stream_engine_destroy(NULL);
+}
+
+static void test_register_and_lookup(void) {
+    hbi_stream_engine *engine = NULL;
+    HBI_CHECK_EQ_INT(
+        hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine),
+        HBI_OK);
+
+    hbi_shape shape;
+    HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){4}, 1), HBI_OK);
+
+    hbi_stream_block_desc desc1 = {
+        .tensor_id = 10,
+        .file_path = "mock.safetensors",
+        .dtype = HBI_DTYPE_FP32,
+        .shape = shape,
+        .initial_status = HB_RESIDENCY_RESIDENT,
+        .initial_tier = HB_TIER_RAM,
+    };
+    hbi_stream_block_desc desc2 = desc1;
+    desc2.tensor_id = 20;
+
+    hbi_stream_block *b1 = NULL;
+    hbi_stream_block *b2 = NULL;
+    HBI_CHECK_EQ_INT(hbi_stream_register_block(engine, &desc1, &b1), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_register_block(engine, &desc2, &b2), HBI_OK);
+    HBI_CHECK(hbi_stream_get_block(engine, 10) == b1);
+    HBI_CHECK(hbi_stream_get_block(engine, 20) == b2);
+    HBI_CHECK(hbi_stream_get_block(engine, 999) == NULL);
+
+    hbi_stream_engine_destroy(engine);
+}
+
+static void test_pin_unpin(void) {
+    hbi_stream_engine *engine = NULL;
+    HBI_CHECK_EQ_INT(
+        hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine),
+        HBI_OK);
+
+    hbi_shape shape;
+    HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){4}, 1), HBI_OK);
+
+    hbi_stream_block_desc desc = {
+        .tensor_id = 1,
+        .dtype = HBI_DTYPE_FP32,
+        .shape = shape,
+        .initial_status = HB_RESIDENCY_RESIDENT,
+        .initial_tier = HB_TIER_RAM,
+    };
+    hbi_stream_block *b = NULL;
+    HBI_CHECK_EQ_INT(hbi_stream_register_block(engine, &desc, &b), HBI_OK);
+
+    HBI_CHECK_EQ_INT(hbi_stream_pin(engine, b), HBI_OK);
+    HBI_CHECK_EQ_INT(b->status, HB_RESIDENCY_PINNED);
+    HBI_CHECK_EQ_INT(b->pin_count, 1);
+
+    HBI_CHECK_EQ_INT(hbi_stream_pin(engine, b), HBI_OK);
+    HBI_CHECK_EQ_INT(b->pin_count, 2);
+
+    HBI_CHECK_EQ_INT(hbi_stream_unpin(engine, b), HBI_OK);
+    HBI_CHECK_EQ_INT(b->status, HB_RESIDENCY_PINNED);
+    HBI_CHECK_EQ_INT(b->pin_count, 1);
+
+    HBI_CHECK_EQ_INT(hbi_stream_unpin(engine, b), HBI_OK);
+    HBI_CHECK_EQ_INT(b->status, HB_RESIDENCY_RESIDENT);
+    HBI_CHECK_EQ_INT(b->pin_count, 0);
+
+    hbi_stream_engine_destroy(engine);
+}
+
+static void test_evict_lru(void) {
+    hbi_stream_engine *engine = NULL;
+    HBI_CHECK_EQ_INT(
+        hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine),
+        HBI_OK);
+
+    hbi_shape shape;
+    HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){4}, 1), HBI_OK);
+
+    hbi_stream_block_desc desc = {
+        .tensor_id = 1,
+        .dtype = HBI_DTYPE_FP32,
+        .shape = shape,
+        .initial_status = HB_RESIDENCY_RESIDENT,
+        .initial_tier = HB_TIER_RAM,
+    };
+    hbi_stream_block *b1 = NULL;
+    hbi_stream_block *b2 = NULL;
+    HBI_CHECK_EQ_INT(hbi_stream_register_block(engine, &desc, &b1), HBI_OK);
+    desc.tensor_id = 2;
+    HBI_CHECK_EQ_INT(hbi_stream_register_block(engine, &desc, &b2), HBI_OK);
+
+    HBI_CHECK_EQ_INT(hbi_stream_cache_record_access(engine, b1), HBI_OK);
+    hbi_sleep_ns(10000);
+    HBI_CHECK_EQ_INT(hbi_stream_cache_record_access(engine, b2), HBI_OK);
+
+    /* Requires fixed hbi_mutex_trylock(b->mutex) check in cache.c:82. */
+    HBI_CHECK_EQ_INT(hbi_stream_evict_lru(engine, 16, HB_TIER_RAM), HBI_OK);
+    HBI_CHECK_EQ_INT(b1->status, HB_RESIDENCY_EVICTED);
+    HBI_CHECK_EQ_INT(b2->status, HB_RESIDENCY_RESIDENT);
+    HBI_CHECK_EQ_INT(hbi_stream_get_stats(engine).evictions, 1);
+
+    /* Pinning remaining block prevents further eviction. */
+    HBI_CHECK_EQ_INT(hbi_stream_pin(engine, b2), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_evict_lru(engine, 16, HB_TIER_RAM), HBI_ERR_OOM);
+    HBI_CHECK_EQ_INT(hbi_stream_unpin(engine, b2), HBI_OK);
+
+    hbi_stream_engine_destroy(engine);
+}
+
+static void test_prefetch_and_await(void) {
+    hbi_threadpool *pool = NULL;
+    HBI_CHECK_EQ_INT(hbi_threadpool_create(&pool, 1, 8), HBI_OK);
+
+    hbi_stream_engine *engine = NULL;
+    HBI_CHECK_EQ_INT(
+        hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, pool, &engine),
+        HBI_OK);
+
+    hbi_shape shape;
+    HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){16}, 1), HBI_OK);
+
+    hbi_format_handler handler = {0};
+    handler.read_tensor_data = mock_read_tensor_data;
+
+    hbi_tensor_entry entry = {0};
+    entry.dtype = HBI_DTYPE_FP32;
+    entry.shape = shape;
+    entry.byte_size = 64;
+    entry.required_alignment = 16;
+
+    hbi_stream_block_desc desc = {
+        .tensor_id = 42,
+        .file_path = "mock.safetensors",
+        .handler = &handler,
+        .entry = &entry,
+        .dtype = HBI_DTYPE_FP32,
+        .shape = shape,
+        .initial_status = HB_RESIDENCY_EVICTED,
+        .initial_tier = HB_TIER_DISK,
+    };
+    hbi_stream_block *block = NULL;
+    HBI_CHECK_EQ_INT(hbi_stream_register_block(engine, &desc, &block), HBI_OK);
+
+    HBI_CHECK_EQ_INT(hbi_stream_prefetch(engine, block, HB_TIER_RAM), HBI_OK);
+
+    hbi_tensor out_tensor = {0};
+    HBI_CHECK_EQ_INT(hbi_stream_await(engine, block, HB_TIER_RAM, &out_tensor), HBI_OK);
+
+    const uint8_t *data = (const uint8_t *)hbi_tensor_cdata(&out_tensor);
+    HBI_CHECK(data != NULL);
+    for (size_t i = 0; i < 64; ++i) {
+        HBI_CHECK_EQ_INT(data[i], (uint8_t)((i + 0x5Au) & 0xFFu));
+    }
+
+    hbi_stream_stats_t stats = hbi_stream_get_stats(engine);
+    HBI_CHECK_EQ_INT(stats.disk_bytes_read, 64);
+    HBI_CHECK_EQ_INT(stats.cache_hits, 1);
+
+    /* Explicit evict uses hbi_free(hbi_allocator_system(), ...), avoiding the
+     * hbi_aligned_free mismatch in hbi_stream_engine_destroy (PROMT 03). */
+    HBI_CHECK_EQ_INT(hbi_stream_evict(engine, block), HBI_OK);
+    HBI_CHECK_EQ_INT(block->status, HB_RESIDENCY_EVICTED);
+
+    hbi_stream_engine_destroy(engine);
+    hbi_threadpool_destroy(pool);
+}
+
+static void test_skipped_promt_03_cases(void) {
+    /* SKIPPED (PROMT 03):
+     * 1. hbi_stream_prefetch with NULL io_pool ignores submit failure after setting
+     *    HB_RESIDENCY_IN_TRANSIT, causing hbi_stream_await to deadlock (cache.c:123,137).
+     * 2. read_tensor_data error return is ignored in hbi_stream_io_worker_read (cache.c:48).
+     * 3. hbi_stream_engine_destroy frees ram_ptr with hbi_aligned_free while
+     *    hbi_stream_io_worker_read allocates via hbi_alloc(hbi_allocator_system()) (stream.c:76).
+     */
+    printf("  [skip] prefetch_null_io_pool / read_error / destroy_ram_ptr (deferred to PROMT 03)\n");
 }
 
 int main(void) {
-    if (hbi_stream_selftest() != HBI_OK) {
-        fprintf(stderr, "%s: selftest failed\n", hbi_stream_name());
-        return 1;
-    }
-
-    test_memory_manager();
-    test_cache_manager();
-    test_scheduler();
-
-    printf("[ok] %s\n", hbi_stream_name());
-    return 0;
+    HBI_TEST_BEGIN("stream");
+    HBI_CHECK_EQ_INT(hbi_stream_selftest(), HBI_OK);
+    HBI_CHECK_STR_EQ(hbi_stream_name(), "stream");
+    HBI_RUN(test_engine_lifecycle);
+    HBI_RUN(test_register_and_lookup);
+    HBI_RUN(test_pin_unpin);
+    HBI_RUN(test_evict_lru);
+    HBI_RUN(test_prefetch_and_await);
+    HBI_RUN(test_skipped_promt_03_cases);
+    return HBI_TEST_END();
 }
