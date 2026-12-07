@@ -409,6 +409,10 @@ void hbi_model_load_session_destroy(hbi_load_session *session) {
     if (!session) {
         return;
     }
+    if (session->file_map) {
+        hbi_file_map_close(session->file_map);
+        session->file_map = NULL;
+    }
     hbi_model_manifest_destroy(session->manifest);
     hbi_model_metadata_destroy(session->metadata);
     hbi_allocator *a = session->allocator;
@@ -429,6 +433,19 @@ const hbi_load_statistics *hbi_load_session_statistics(const hbi_load_session *s
 
 hbi_model_format hbi_load_session_format(const hbi_load_session *session) {
     return session ? session->detected_format : HBI_MODEL_FORMAT_UNKNOWN;
+}
+
+hbi_status hbi_load_session_tensor_data(const hbi_load_session *s, const hbi_tensor_entry *e,
+                                        const void **out_ptr) {
+    if (!s || !e || !out_ptr) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "load_session_tensor_data: NULL arg");
+    }
+    *out_ptr = NULL;
+    if (!s->handler || !s->handler->map_tensor || !s->file_map) {
+        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
+                           "load_session_tensor_data: format has no zero-copy mapping");
+    }
+    return s->handler->map_tensor(s, e, out_ptr);
 }
 
 /* ── Load pipeline ───────────────────────────────────────────────────────── */
@@ -507,7 +524,17 @@ hbi_status hbi_model_load(const hbi_load_options *options, hbi_allocator *alloca
     }
     session->state = HBI_LOAD_STATE_VALIDATED;
 
-    /* 6. Compute statistics. */
+    /* 6. Map data file when the format supports zero-copy access. */
+    if (handler->map_tensor) {
+        st = hbi_file_map_open(&session->file_map, options->model_path);
+        if (st != HBI_OK) {
+            session->state = HBI_LOAD_STATE_FAILED;
+            hbi_model_load_session_destroy(session);
+            return st;
+        }
+    }
+
+    /* 7. Compute statistics. */
     session->stats.tensors_registered = hbi_model_manifest_count(session->manifest);
     uint64_t total_bytes = 0;
     for (uint32_t i = 0; i < session->stats.tensors_registered; ++i) {

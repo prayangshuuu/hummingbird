@@ -107,8 +107,8 @@ static hbi_status read_header(const char *path, char **out_json, uint64_t *out_h
         return HBI_ERR_SET(HBI_ERR_IO, 0, "safetensors: cannot read header length");
     }
     uint64_t header_len = read_le_u64(lenbuf);
-    if (header_len == 0 || header_len >= SAFETENSORS_MAX_HEADER ||
-        (uint64_t)file_size < 8 + header_len) {
+    if (header_len == 0 || header_len >= SAFETENSORS_MAX_HEADER || (uint64_t)file_size < 8u ||
+        header_len > (uint64_t)file_size - 8u || header_len > (uint64_t)SIZE_MAX) {
         fclose(f);
         return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "safetensors: bad header length %" PRIu64,
                             header_len);
@@ -175,6 +175,18 @@ static hbi_status parse_tensor_entry(const char *name, const hbi_json_value *obj
         return st;
     }
 
+    int64_t elem_count = 0;
+    st = hbi_shape_elem_count(&sh, &elem_count);
+    if (st != HBI_OK) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "safetensors: tensor '%s' shape overflow", name);
+    }
+    size_t expected_bytes = 0;
+    st = hbi_dtype_packed_nbytes(dtype, elem_count, &expected_bytes);
+    if (st != HBI_OK) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "safetensors: tensor '%s' byte size overflow",
+                            name);
+    }
+
     /* data_offsets = [begin, end) relative to the data region base. */
     if (hbi_json_array_count(offs) != 2) {
         return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "safetensors: tensor '%s' bad data_offsets", name);
@@ -184,12 +196,18 @@ static hbi_status parse_tensor_entry(const char *name, const hbi_json_value *obj
         hbi_json_as_int(hbi_json_array_at(offs, 1), &end) != HBI_OK || begin < 0 || end < begin) {
         return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "safetensors: tensor '%s' offset range", name);
     }
-    uint64_t abs_begin = data_base + (uint64_t)begin;
-    uint64_t byte_size = (uint64_t)(end - begin);
-    if (abs_begin + byte_size > file_size) {
+    uint64_t data_region_size = file_size - data_base;
+    if ((uint64_t)end > data_region_size) {
         return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
                             "safetensors: tensor '%s' extends past EOF (%" PRIu64 " > %" PRIu64 ")",
-                            name, abs_begin + byte_size, file_size);
+                            name, (uint64_t)end, data_region_size);
+    }
+    uint64_t abs_begin = data_base + (uint64_t)begin;
+    uint64_t byte_size = (uint64_t)end - (uint64_t)begin;
+    if (byte_size != (uint64_t)expected_bytes) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
+                            "safetensors: tensor '%s' size %" PRIu64 " != expected %zu", name,
+                            byte_size, expected_bytes);
     }
 
     memset(out, 0, sizeof(*out));
@@ -204,6 +222,15 @@ static hbi_status parse_tensor_entry(const char *name, const hbi_json_value *obj
     out->file_offset = abs_begin;
     out->byte_size = byte_size;
     out->required_alignment = hbi_dtype_align(dtype);
+    if ((abs_begin % 64u) == 0u) {
+        out->data_alignment = 64u;
+    } else if ((abs_begin % 16u) == 0u) {
+        out->data_alignment = 16u;
+    } else if ((abs_begin % 4u) == 0u) {
+        out->data_alignment = 4u;
+    } else {
+        out->data_alignment = 1u;
+    }
     out->shard_index = 0;
     out->residency = HBI_RESIDENCY_DEFAULT;
     return HBI_OK;
@@ -313,12 +340,30 @@ static hbi_status safetensors_read_tensor_data(const char *path, const hbi_tenso
     return HBI_OK;
 }
 
+static hbi_status safetensors_map_tensor(const hbi_load_session *session,
+                                         const hbi_tensor_entry *entry, const void **out_ptr) {
+    if (!session || !entry || !out_ptr || !session->file_map) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "safetensors_map: NULL arg");
+    }
+    *out_ptr = NULL;
+    uint64_t map_size = hbi_file_map_size(session->file_map);
+    const void *base = hbi_file_map_data(session->file_map);
+    if (!base || entry->file_offset > map_size ||
+        entry->byte_size > map_size - entry->file_offset) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
+                            "safetensors_map: tensor '%s' exceeds mapped file bounds", entry->name);
+    }
+    *out_ptr = (const unsigned char *)base + (size_t)entry->file_offset;
+    return HBI_OK;
+}
+
 static const hbi_format_handler g_safetensors_handler = {
     .name = "safetensors",
     .format = HBI_MODEL_FORMAT_SAFETENSORS,
     .detect = safetensors_detect,
     .parse_metadata = safetensors_parse_metadata,
     .read_tensor_data = safetensors_read_tensor_data,
+    .map_tensor = safetensors_map_tensor,
 };
 
 hbi_status hbi_format_safetensors_register(void) {

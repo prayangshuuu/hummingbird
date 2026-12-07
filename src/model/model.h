@@ -77,6 +77,7 @@ typedef struct hbi_tensor_entry {
     uint64_t file_offset;           /* byte offset into the model file/shard */
     uint64_t byte_size;             /* total bytes on disk for this tensor */
     size_t required_alignment;      /* minimum alignment for the data buffer */
+    size_t data_alignment;          /* actual file/mapped alignment tier (64/16/4/1) */
     uint32_t shard_index;           /* index of the shard file (0 for single-file) */
     hbi_residency_hint residency;   /* placement suggestion */
 } hbi_tensor_entry;
@@ -162,6 +163,8 @@ typedef struct hbi_load_statistics {
 
 /* ── Format handler vtable ───────────────────────────────────────────────── */
 
+struct hbi_load_session;
+
 typedef struct hbi_format_handler {
     const char *name;        /* e.g. "gguf", "safetensors" */
     hbi_model_format format; /* which format this handler owns */
@@ -181,6 +184,11 @@ typedef struct hbi_format_handler {
      * Returns HBI_ERR_UNSUPPORTED if the handler is a skeleton. */
     hbi_status (*read_tensor_data)(const char *path, const hbi_tensor_entry *entry, void *buf,
                                    size_t buf_size);
+
+    /* Optional: resolve a zero-copy pointer into the session's mapped file(s).
+     * May be NULL when the format does not support mmap access. */
+    hbi_status (*map_tensor)(const struct hbi_load_session *session, const hbi_tensor_entry *entry,
+                             const void **out_ptr);
 } hbi_format_handler;
 
 /* Register a format handler. Called at init time, before workers.
@@ -224,6 +232,11 @@ const hbi_model_manifest *hbi_load_session_manifest(const hbi_load_session *sess
 const hbi_model_metadata *hbi_load_session_metadata(const hbi_load_session *session);
 const hbi_load_statistics *hbi_load_session_statistics(const hbi_load_session *session);
 hbi_model_format hbi_load_session_format(const hbi_load_session *session);
+
+/* Return a zero-copy read-only pointer into the session's memory-mapped data
+ * for tensor `e`. Returns HBI_ERR_UNSUPPORTED if the format has no mapping. */
+hbi_status hbi_load_session_tensor_data(const hbi_load_session *s, const hbi_tensor_entry *e,
+                                        const void **out_ptr);
 
 /* ── Module identity / self-test ─────────────────────────────────────────── */
 

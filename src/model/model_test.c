@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define ASSERT(cond, msg)                                                                          \
@@ -657,6 +658,127 @@ static int test_tiny_llama_fixture_load(void) {
     return 0;
 }
 
+static int test_safetensors_zero_copy_mmap(void) {
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_safetensors_register() == HBI_OK, "register safetensors");
+
+    const char *f32_path = "tests/fixtures/tiny_llama/model.safetensors";
+    hbi_load_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.model_path = f32_path;
+    opts.format_hint = HBI_MODEL_FORMAT_SAFETENSORS;
+
+    hbi_load_session *session = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_OK,
+           "load tiny_llama for zero-copy");
+
+    const hbi_model_manifest *m = hbi_load_session_manifest(session);
+    uint32_t count = hbi_model_manifest_count(m);
+    ASSERT(count == 21u, "21 tensors in tiny_llama");
+
+    size_t align_counts[4] = {0, 0, 0, 0}; /* 64, 16, 4, 1 */
+    for (uint32_t i = 0; i < count; ++i) {
+        const hbi_tensor_entry *e = hbi_model_manifest_entry(m, i);
+        const void *mapped_ptr = NULL;
+        ASSERT(hbi_load_session_tensor_data(session, e, &mapped_ptr) == HBI_OK,
+               "hbi_load_session_tensor_data succeeds");
+        ASSERT(mapped_ptr != NULL, "mapped pointer non-NULL");
+
+        void *read_buf = malloc(e->byte_size);
+        ASSERT(read_buf != NULL, "alloc read_buf");
+        ASSERT(session->handler->read_tensor_data(f32_path, e, read_buf, e->byte_size) == HBI_OK,
+               "read_tensor_data succeeds");
+        ASSERT(memcmp(mapped_ptr, read_buf, e->byte_size) == 0,
+               "mapped bytes equal read_tensor_data bytes");
+        free(read_buf);
+
+        size_t ptr_align = (((uintptr_t)mapped_ptr % 64u) == 0u)   ? 64u
+                           : (((uintptr_t)mapped_ptr % 16u) == 0u) ? 16u
+                           : (((uintptr_t)mapped_ptr % 4u) == 0u)  ? 4u
+                                                                   : 1u;
+        ASSERT(e->data_alignment == ptr_align || ptr_align >= e->data_alignment,
+               "recorded alignment tier matches mapped pointer");
+        if (e->data_alignment == 64u)
+            align_counts[0]++;
+        else if (e->data_alignment == 16u)
+            align_counts[1]++;
+        else if (e->data_alignment == 4u)
+            align_counts[2]++;
+        else
+            align_counts[3]++;
+    }
+    printf("  tiny_llama tensor alignment counts: 64B=%zu 16B=%zu 4B=%zu 1B=%zu\n", align_counts[0],
+           align_counts[1], align_counts[2], align_counts[3]);
+
+    /* Verify non-mapped format (mock) returns HBI_ERR_UNSUPPORTED. */
+    hbi_model_load_session_destroy(session);
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_handler_register(&g_mock_handler) == HBI_OK, "register mock");
+    memset(&opts, 0, sizeof(opts));
+    opts.model_path = "mock.gguf";
+    opts.format_hint = HBI_MODEL_FORMAT_GGUF;
+    session = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_OK, "load mock");
+    const hbi_tensor_entry *mock_e = hbi_model_manifest_entry(hbi_load_session_manifest(session), 0);
+    const void *dummy_ptr = NULL;
+    ASSERT(hbi_load_session_tensor_data(session, mock_e, &dummy_ptr) == HBI_ERR_UNSUPPORTED,
+           "mock format returns HBI_ERR_UNSUPPORTED");
+    ASSERT(dummy_ptr == NULL, "out_ptr NULL on unsupported");
+    hbi_model_load_session_destroy(session);
+
+    hbi_format_handler_registry_clear();
+    return 0;
+}
+
+static int test_safetensors_corrupt_validation(void) {
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_safetensors_register() == HBI_OK, "register safetensors");
+
+    const char *path = "test_tmp_corrupt_val.safetensors";
+    hbi_load_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.model_path = path;
+    opts.format_hint = HBI_MODEL_FORMAT_SAFETENSORS;
+
+    /* 1. Offsets past end of data region. */
+    const char *j_past = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}";
+    ASSERT(write_safetensors(path, j_past, 4) == 0, "write past-EOF");
+    hbi_load_session *session = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "reject offsets past EOF with HBI_ERR_CORRUPT");
+    ASSERT(session == NULL, "session NULL");
+    remove(path);
+
+    /* 2. Size mismatch: shape [2,2] F32 needs 16B, offsets give 8B. */
+    const char *j_mismatch = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,8]}}";
+    ASSERT(write_safetensors(path, j_mismatch, 16) == 0, "write size mismatch");
+    session = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "reject size mismatch with HBI_ERR_CORRUPT");
+    ASSERT(session == NULL, "session NULL");
+    remove(path);
+
+    /* 3. Huge header_len exceeding file size / 100 MB cap. */
+    FILE *f = fopen(path, "wb");
+    ASSERT(f != NULL, "open huge header file");
+    uint64_t huge = 200ull * 1024ull * 1024ull;
+    uint8_t lenbuf[8];
+    for (int i = 0; i < 8; ++i) {
+        lenbuf[i] = (uint8_t)((huge >> (8 * i)) & 0xFFu);
+    }
+    fwrite(lenbuf, 1, 8, f);
+    fwrite("{}", 1, 2, f);
+    fclose(f);
+    session = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "reject huge header_len with HBI_ERR_CORRUPT");
+    ASSERT(session == NULL, "session NULL");
+    remove(path);
+
+    hbi_format_handler_registry_clear();
+    return 0;
+}
+
 int main(void) {
     hbi_error_clear();
 
@@ -675,6 +797,8 @@ int main(void) {
     failures += test_safetensors_overflow();
     failures += test_concurrent_load_sessions();
     failures += test_tiny_llama_fixture_load();
+    failures += test_safetensors_zero_copy_mmap();
+    failures += test_safetensors_corrupt_validation();
     failures += test_selftest();
 
     if (failures == 0) {

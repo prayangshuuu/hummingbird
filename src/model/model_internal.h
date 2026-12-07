@@ -7,6 +7,7 @@
 #define HB_MODEL_INTERNAL_H
 
 #include "model/model.h"
+#include "platform/platform.h"
 
 /* ── Manifest ────────────────────────────────────────────────────────────── */
 
@@ -53,6 +54,7 @@ struct hbi_load_session {
     hbi_load_options options;
     hbi_model_format detected_format;
     const hbi_format_handler *handler;
+    hbi_file_map *file_map;
     hbi_load_state state;
 };
 
