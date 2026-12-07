@@ -577,6 +577,84 @@ static int test_concurrent_load_sessions(void) {
     return 0;
 }
 
+static int test_tiny_llama_fixture_load(void) {
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_safetensors_register() == HBI_OK, "register safetensors");
+
+    const char *f32_path = "tests/fixtures/tiny_llama/model.safetensors";
+    hbi_load_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.model_path = f32_path;
+    opts.format_hint = HBI_MODEL_FORMAT_SAFETENSORS;
+
+    hbi_load_session *session = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_OK,
+           "load tiny_llama f32");
+    ASSERT(session != NULL, "tiny_llama session non-NULL");
+
+    const hbi_model_manifest *m = hbi_load_session_manifest(session);
+    ASSERT(m != NULL, "tiny_llama manifest non-NULL");
+    ASSERT(hbi_model_manifest_count(m) == 21u, "tiny_llama has 21 tensors");
+
+    const hbi_tensor_entry *emb = hbi_model_manifest_find(m, "model.embed_tokens.weight");
+    ASSERT(emb != NULL, "find embed_tokens.weight");
+    ASSERT(emb->dtype == HBI_DTYPE_FP32, "embed_tokens dtype FP32");
+    ASSERT(emb->shape.rank == 2 && emb->shape.dims[0] == 256 && emb->shape.dims[1] == 64,
+           "embed_tokens shape [256, 64]");
+
+    const hbi_tensor_entry *q0 = hbi_model_manifest_find(m, "model.layers.0.self_attn.q_proj.weight");
+    ASSERT(q0 != NULL, "find layer 0 q_proj");
+    ASSERT(q0->dtype == HBI_DTYPE_FP32, "q_proj dtype FP32");
+    ASSERT(q0->shape.rank == 2 && q0->shape.dims[0] == 64 && q0->shape.dims[1] == 64,
+           "q_proj shape [64, 64]");
+
+    const hbi_tensor_entry *k0 = hbi_model_manifest_find(m, "model.layers.0.self_attn.k_proj.weight");
+    ASSERT(k0 != NULL, "find layer 0 k_proj");
+    ASSERT(k0->dtype == HBI_DTYPE_FP32, "k_proj dtype FP32");
+    ASSERT(k0->shape.rank == 2 && k0->shape.dims[0] == 32 && k0->shape.dims[1] == 64,
+           "k_proj shape [32, 64]");
+
+    const hbi_tensor_entry *d1 = hbi_model_manifest_find(m, "model.layers.1.mlp.down_proj.weight");
+    ASSERT(d1 != NULL, "find layer 1 down_proj");
+    ASSERT(d1->dtype == HBI_DTYPE_FP32, "down_proj dtype FP32");
+    ASSERT(d1->shape.rank == 2 && d1->shape.dims[0] == 64 && d1->shape.dims[1] == 128,
+           "down_proj shape [64, 128]");
+
+    const hbi_tensor_entry *norm = hbi_model_manifest_find(m, "model.norm.weight");
+    ASSERT(norm != NULL, "find model.norm.weight");
+    ASSERT(norm->dtype == HBI_DTYPE_FP32, "norm dtype FP32");
+    ASSERT(norm->shape.rank == 1 && norm->shape.dims[0] == 64, "norm shape [64]");
+
+    const hbi_tensor_entry *lm = hbi_model_manifest_find(m, "lm_head.weight");
+    ASSERT(lm != NULL, "find lm_head.weight");
+    ASSERT(lm->dtype == HBI_DTYPE_FP32, "lm_head dtype FP32");
+    ASSERT(lm->shape.rank == 2 && lm->shape.dims[0] == 256 && lm->shape.dims[1] == 64,
+           "lm_head shape [256, 64]");
+
+    float norm_buf[64];
+    ASSERT(session->handler->read_tensor_data(f32_path, norm, norm_buf, sizeof(norm_buf)) == HBI_OK,
+           "read model.norm.weight");
+    ASSERT(norm_buf[0] >= -0.081f && norm_buf[0] <= 0.081f, "norm_buf[0] in [-0.08, 0.08]");
+
+    hbi_model_load_session_destroy(session);
+
+    /* Also verify the BF16 fixture loads cleanly with BF16 dtypes. */
+    const char *bf16_path = "tests/fixtures/tiny_llama_bf16/model.safetensors";
+    opts.model_path = bf16_path;
+    session = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_OK,
+           "load tiny_llama bf16");
+    m = hbi_load_session_manifest(session);
+    ASSERT(hbi_model_manifest_count(m) == 21u, "tiny_llama_bf16 has 21 tensors");
+    const hbi_tensor_entry *emb_bf16 = hbi_model_manifest_find(m, "model.embed_tokens.weight");
+    ASSERT(emb_bf16 != NULL && emb_bf16->dtype == HBI_DTYPE_BF16, "bf16 embed dtype");
+    ASSERT(emb_bf16->byte_size == 256u * 64u * 2u, "bf16 embed byte_size");
+    hbi_model_load_session_destroy(session);
+
+    hbi_format_handler_registry_clear();
+    return 0;
+}
+
 int main(void) {
     hbi_error_clear();
 
@@ -594,6 +672,7 @@ int main(void) {
     failures += test_manifest_overflow();
     failures += test_safetensors_overflow();
     failures += test_concurrent_load_sessions();
+    failures += test_tiny_llama_fixture_load();
     failures += test_selftest();
 
     if (failures == 0) {

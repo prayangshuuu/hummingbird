@@ -70,4 +70,5 @@ docs/architecture/
 *.onnx
 *.pt
 *.ckpt
+!tests/fixtures/**
 .claude/

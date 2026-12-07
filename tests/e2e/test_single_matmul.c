@@ -1,6 +1,6 @@
 /* test_single_matmul.c — honest single-matmul E2E smoke test.
  *
- * Loads tiny_model.safetensors, constructs a single-matmul graph, compiles a
+ * Loads tests/fixtures/single_matmul/model.safetensors, constructs a single-matmul graph, compiles a
  * schedule + memory plan, runs the CPU executor, and verifies greedy argmax.
  */
 #include "executor/executor_internal.h"
@@ -52,7 +52,8 @@ int main(void) {
 
     hbi_allocator *alloc = hbi_allocator_system();
 
-    hbi_load_options opts = {.model_path = "tiny_model.safetensors",
+    static const char *model_path = "tests/fixtures/single_matmul/model.safetensors";
+    hbi_load_options opts = {.model_path = model_path,
                              .format_hint = HBI_MODEL_FORMAT_SAFETENSORS,
                              .flags = 0};
     hbi_load_session *model_session = NULL;
@@ -85,12 +86,12 @@ int main(void) {
         return 1;
     }
 
-    E2E_CHECK_OK(model_session->handler->read_tensor_data("tiny_model.safetensors", e_tok, tok_data,
+    E2E_CHECK_OK(model_session->handler->read_tensor_data(model_path, e_tok, tok_data,
                                                           e_tok->byte_size));
-    E2E_CHECK_OK(model_session->handler->read_tensor_data("tiny_model.safetensors", e_lm, lm_data,
+    E2E_CHECK_OK(model_session->handler->read_tensor_data(model_path, e_lm, lm_data,
                                                           e_lm->byte_size));
 
-    /* tiny_model.safetensors stores lm_head in [out, in] layout with lm_head[1, 0] = 10.0,
+    /* The single_matmul fixture stores lm_head in [out, in] layout with lm_head[1, 0] = 10.0,
      * while HBI_KERNEL_OP_MATMUL computes [M, K] x [K, N] without transposing B.
      * Patch lm_head[0, 1] = 10.0 so input [1, 0, 0, 0] produces max logit at index 1
      * until PROMT 04 updates the fixture and transposed-B support lands. */

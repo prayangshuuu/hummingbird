@@ -207,13 +207,13 @@ static void noop_on_text(const char *text, void *ud) {
     }
 }
 
-static void test_session_destroy_with_tiny_model_no_leak(void) {
+static void test_session_destroy_with_single_matmul_no_leak(void) {
     hbi_format_handler_registry_clear();
     HBI_CHECK_EQ_INT(hbi_format_safetensors_register(), HBI_OK);
 
     hbi_allocator *alloc = hbi_allocator_system();
     hbi_load_options opts = {
-        .model_path = "tiny_model.safetensors",
+        .model_path = "tests/fixtures/single_matmul/model.safetensors",
         .format_hint = HBI_MODEL_FORMAT_SAFETENSORS,
         .flags = 0,
     };
@@ -308,7 +308,7 @@ int main(void) {
     HBI_RUN(test_generate_without_model_returns_state_err);
     HBI_RUN(test_cancel_and_reset);
     HBI_RUN(test_config_defaults);
-    HBI_RUN(test_session_destroy_with_tiny_model_no_leak);
+    HBI_RUN(test_session_destroy_with_single_matmul_no_leak);
     HBI_RUN(test_pipeline_reset_frees_planner_no_leak);
     HBI_RUN(test_generate_gqa_head_dim_and_sampler_error);
     return HBI_TEST_END();

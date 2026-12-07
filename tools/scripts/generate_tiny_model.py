@@ -36,9 +36,9 @@ data = tok_emb.tobytes() + lm_head.tobytes()
 header = json.dumps(tensor_info).encode("utf-8")
 header_len = struct.pack("<Q", len(header))
 
-with open("tiny_model.safetensors", "wb") as f:
+with open("tests/fixtures/single_matmul/model.safetensors", "wb") as f:
     f.write(header_len)
     f.write(header)
     f.write(data)
     
-print("tiny_model.safetensors created.")
+print("tests/fixtures/single_matmul/model.safetensors created.")

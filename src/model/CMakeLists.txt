@@ -18,6 +18,8 @@ if(HB_BUILD_TESTS)
     add_executable(test_model model_test.c)
     target_link_libraries(test_model PRIVATE hb_model hb_test_support)
     hb_apply_common(test_model)
-    add_test(NAME model COMMAND test_model)
+    add_test(NAME model
+             COMMAND test_model
+             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     set_tests_properties(model PROPERTIES LABELS unit)
 endif()
