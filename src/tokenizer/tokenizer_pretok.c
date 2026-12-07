@@ -1,0 +1,637 @@
+/* tokenizer_pretok.c — Regex-free HF pre-tokenizers & added-token splitting (PROMT 17). */
+#include "tokenizer/tokenizer_hf.h"
+#include "tokenizer/unicode_tables.h"
+
+#include <ctype.h>
+#include <string.h>
+
+typedef struct decoded_cp {
+    uint32_t cp;
+    uint32_t bytes;
+    bool valid;
+} decoded_cp;
+
+static decoded_cp next_cp(const char *s, size_t len, size_t pos) {
+    if (pos >= len) {
+        return (decoded_cp){0u, 0u, false};
+    }
+    uint32_t cp = 0;
+    uint32_t n = hbi_utf8_decode((const uint8_t *)s + pos, len - pos, &cp);
+    if (n == 0u) {
+        return (decoded_cp){(uint32_t)(uint8_t)s[pos], 1u, false};
+    }
+    return (decoded_cp){cp, n, true};
+}
+
+static decoded_cp prev_cp(const char *s, size_t start_bound, size_t end_pos) {
+    if (end_pos <= start_bound) {
+        return (decoded_cp){0u, 0u, false};
+    }
+    size_t p = end_pos - 1u;
+    size_t back = 0u;
+    while (p > start_bound && back < 3u && (((uint8_t)s[p] & 0xC0u) == 0x80u)) {
+        p--;
+        back++;
+    }
+    uint32_t cp = 0;
+    uint32_t n = hbi_utf8_decode((const uint8_t *)s + p, end_pos - p, &cp);
+    if (n != (uint32_t)(end_pos - p)) {
+        return (decoded_cp){(uint32_t)(uint8_t)s[end_pos - 1u], 1u, false};
+    }
+    return (decoded_cp){cp, n, true};
+}
+
+static inline bool cp_is_letter(decoded_cp d) {
+    return d.valid && hbi_unicode_is_letter(d.cp);
+}
+
+static inline bool cp_is_number(decoded_cp d) {
+    return d.valid && hbi_unicode_is_number(d.cp);
+}
+
+static inline bool cp_is_space(decoded_cp d) {
+    return d.valid && hbi_unicode_is_space(d.cp);
+}
+
+static inline bool cp_is_punct_other(decoded_cp d) {
+    return !cp_is_space(d) && !cp_is_letter(d) && !cp_is_number(d);
+}
+
+static bool is_word_cp(decoded_cp d) {
+    if (!d.valid) {
+        return false;
+    }
+    return hbi_unicode_is_letter(d.cp) || hbi_unicode_is_number(d.cp) || d.cp == '_';
+}
+
+/* ── Regex-free hand-written scanners ────────────────────────────────────── */
+
+static size_t match_contraction(const char *s, size_t len, size_t pos, bool case_insensitive) {
+    if (pos + 2u > len || s[pos] != '\'') {
+        return 0u;
+    }
+    char c1 = s[pos + 1u];
+    char l1 = case_insensitive ? (char)tolower((unsigned char)c1) : c1;
+    if (l1 == 's' || l1 == 't' || l1 == 'm' || l1 == 'd') {
+        return 2u;
+    }
+    if (pos + 3u <= len) {
+        char c2 = s[pos + 2u];
+        char l2 = case_insensitive ? (char)tolower((unsigned char)c2) : c2;
+        if ((l1 == 'r' && l2 == 'e') || (l1 == 'v' && l2 == 'e') || (l1 == 'l' && l2 == 'l')) {
+            return 3u;
+        }
+    }
+    return 0u;
+}
+
+/* Pattern: 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+ */
+static size_t scan_gpt2_next(const char *s, size_t len, size_t pos) {
+    size_t c = match_contraction(s, len, pos, false);
+    if (c > 0u) {
+        return c;
+    }
+
+    size_t after_opt_sp = (s[pos] == ' ' && pos + 1u < len) ? pos + 1u : pos;
+    decoded_cp d = next_cp(s, len, after_opt_sp);
+
+    /*  ?\p{L}+ */
+    if (cp_is_letter(d)) {
+        size_t p = after_opt_sp + d.bytes;
+        while (p < len) {
+            decoded_cp nx = next_cp(s, len, p);
+            if (!cp_is_letter(nx)) {
+                break;
+            }
+            p += nx.bytes;
+        }
+        return p - pos;
+    }
+
+    /*  ?\p{N}+ */
+    if (cp_is_number(d)) {
+        size_t p = after_opt_sp + d.bytes;
+        while (p < len) {
+            decoded_cp nx = next_cp(s, len, p);
+            if (!cp_is_number(nx)) {
+                break;
+            }
+            p += nx.bytes;
+        }
+        return p - pos;
+    }
+
+    /*  ?[^\s\p{L}\p{N}]+ */
+    if (cp_is_punct_other(d)) {
+        size_t p = after_opt_sp + d.bytes;
+        while (p < len) {
+            decoded_cp nx = next_cp(s, len, p);
+            if (!cp_is_punct_other(nx)) {
+                break;
+            }
+            p += nx.bytes;
+        }
+        return p - pos;
+    }
+
+    /* \s+(?!\S) | \s+ */
+    size_t p = pos;
+    size_t prev_ws = pos;
+    size_t ws_count = 0u;
+    while (p < len) {
+        decoded_cp nx = next_cp(s, len, p);
+        if (!cp_is_space(nx)) {
+            break;
+        }
+        prev_ws = p;
+        p += nx.bytes;
+        ws_count++;
+    }
+    if (ws_count > 0u) {
+        if (p < len && ws_count >= 2u) {
+            return prev_ws - pos;
+        }
+        return p - pos;
+    }
+
+    return next_cp(s, len, pos).bytes;
+}
+
+/* Shared Llama-3 (max_digits=3) and Qwen2 (max_digits=1) cl100k-style scanner.
+ * Pattern:
+ *   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,M}|
+ *   ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+ */
+static size_t scan_cl100k_next(const char *s, size_t len, size_t pos, uint32_t max_digits) {
+    size_t c = match_contraction(s, len, pos, true);
+    if (c > 0u) {
+        return c;
+    }
+
+    decoded_cp d0 = next_cp(s, len, pos);
+
+    /* [^\r\n\p{L}\p{N}]?\p{L}+ (prefer matching non-\r\n prefix when followed by \p{L}+). */
+    if (d0.cp != '\r' && d0.cp != '\n' && !cp_is_letter(d0) && !cp_is_number(d0) &&
+        pos + d0.bytes < len) {
+        decoded_cp d1 = next_cp(s, len, pos + d0.bytes);
+        if (cp_is_letter(d1)) {
+            size_t p = pos + d0.bytes + d1.bytes;
+            while (p < len) {
+                decoded_cp nx = next_cp(s, len, p);
+                if (!cp_is_letter(nx)) {
+                    break;
+                }
+                p += nx.bytes;
+            }
+            return p - pos;
+        }
+    }
+    if (cp_is_letter(d0)) {
+        size_t p = pos + d0.bytes;
+        while (p < len) {
+            decoded_cp nx = next_cp(s, len, p);
+            if (!cp_is_letter(nx)) {
+                break;
+            }
+            p += nx.bytes;
+        }
+        return p - pos;
+    }
+
+    /* \p{N}{1,max_digits} */
+    if (cp_is_number(d0)) {
+        size_t p = pos + d0.bytes;
+        uint32_t digits = 1u;
+        while (p < len && digits < max_digits) {
+            decoded_cp nx = next_cp(s, len, p);
+            if (!cp_is_number(nx)) {
+                break;
+            }
+            p += nx.bytes;
+            digits++;
+        }
+        return p - pos;
+    }
+
+    /*  ?[^\s\p{L}\p{N}]+[\r\n]* */
+    size_t after_opt_sp = (s[pos] == ' ' && pos + 1u < len) ? pos + 1u : pos;
+    decoded_cp dp = next_cp(s, len, after_opt_sp);
+    if (cp_is_punct_other(dp)) {
+        size_t p = after_opt_sp + dp.bytes;
+        while (p < len) {
+            decoded_cp nx = next_cp(s, len, p);
+            if (!cp_is_punct_other(nx)) {
+                break;
+            }
+            p += nx.bytes;
+        }
+        while (p < len && (s[p] == '\r' || s[p] == '\n')) {
+            p++;
+        }
+        return p - pos;
+    }
+
+    /* \s*[\r\n]+ | \s+(?!\S) | \s+ */
+    size_t p = pos;
+    size_t last_nl_end = pos;
+    size_t prev_ws = pos;
+    size_t ws_count = 0u;
+    while (p < len) {
+        decoded_cp nx = next_cp(s, len, p);
+        if (!cp_is_space(nx)) {
+            break;
+        }
+        prev_ws = p;
+        p += nx.bytes;
+        ws_count++;
+        if (nx.cp == '\r' || nx.cp == '\n') {
+            last_nl_end = p;
+        }
+    }
+    if (last_nl_end > pos) {
+        return last_nl_end - pos;
+    }
+    if (ws_count > 0u) {
+        if (p < len && ws_count >= 2u) {
+            return prev_ws - pos;
+        }
+        return p - pos;
+    }
+
+    return d0.bytes > 0u ? d0.bytes : 1u;
+}
+
+hbi_status hbi_pretok_split_pattern(hbi_hf_split_pattern_id pat_id, const char *raw_pat,
+                                    const char *text, size_t len, hbi_pretok_chunk_fn cb,
+                                    void *ud) {
+    if ((!text && len > 0u) || !cb) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "pretok_split_pattern: NULL arg");
+    }
+    if (pat_id != HBI_HF_PAT_GPT2 && pat_id != HBI_HF_PAT_LLAMA3 && pat_id != HBI_HF_PAT_QWEN2) {
+        return HBI_ERR_SETF(HBI_ERR_UNSUPPORTED, 0,
+                            "tokenizer: unsupported Split regex pattern '%s'",
+                            raw_pat ? raw_pat : "(null)");
+    }
+
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t n = 0u;
+        if (pat_id == HBI_HF_PAT_GPT2) {
+            n = scan_gpt2_next(text, len, pos);
+        } else {
+            uint32_t max_d = (pat_id == HBI_HF_PAT_LLAMA3) ? 3u : 1u;
+            n = scan_cl100k_next(text, len, pos, max_d);
+        }
+        if (n == 0u) {
+            n = 1u;
+        }
+        hbi_status st = cb(text + pos, n, ud);
+        if (st != HBI_OK) {
+            return st;
+        }
+        pos += n;
+    }
+    return HBI_OK;
+}
+
+/* ── Added-token trie ────────────────────────────────────────────────────── */
+
+typedef struct added_trie_node {
+    int32_t first_child;
+    int32_t next_sibling;
+    int32_t tok_idx;
+    uint8_t byte_ch;
+} added_trie_node;
+
+struct hbi_hf_added_trie {
+    added_trie_node *nodes;
+    size_t count;
+    size_t capacity;
+};
+
+static hbi_status trie_add_node(hbi_allocator *a, hbi_hf_added_trie *t, uint8_t ch,
+                                int32_t *out_idx) {
+    if (t->count == t->capacity) {
+        size_t ncap = t->capacity * 2u;
+        added_trie_node *nn = (added_trie_node *)hbi_realloc(
+            a, t->nodes, ncap * sizeof(added_trie_node), 8, HBI_MEM_GENERAL);
+        if (!nn) {
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "added_trie: grow OOM");
+        }
+        t->nodes = nn;
+        t->capacity = ncap;
+    }
+    int32_t idx = (int32_t)t->count++;
+    t->nodes[idx].first_child = -1;
+    t->nodes[idx].next_sibling = -1;
+    t->nodes[idx].tok_idx = -1;
+    t->nodes[idx].byte_ch = ch;
+    *out_idx = idx;
+    return HBI_OK;
+}
+
+hbi_status hbi_hf_added_trie_build(hbi_hf_tokenizer_spec *spec) {
+    if (!spec) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "added_trie_build: NULL spec");
+    }
+    if (spec->num_added_tokens == 0u) {
+        spec->added_trie = NULL;
+        return HBI_OK;
+    }
+
+    hbi_allocator *a = spec->allocator;
+    hbi_hf_added_trie *t =
+        (hbi_hf_added_trie *)hbi_alloc(a, sizeof(hbi_hf_added_trie), 8, HBI_MEM_GENERAL);
+    if (!t) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "added_trie: struct OOM");
+    }
+    size_t init_cap = spec->num_added_tokens * 8u + 16u;
+    t->nodes = (added_trie_node *)hbi_alloc(a, init_cap * sizeof(added_trie_node), 8, HBI_MEM_GENERAL);
+    if (!t->nodes) {
+        hbi_free(a, t);
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "added_trie: nodes OOM");
+    }
+    t->count = 1u;
+    t->capacity = init_cap;
+    t->nodes[0] = (added_trie_node){.first_child = -1, .next_sibling = -1, .tok_idx = -1};
+
+    for (size_t i = 0; i < spec->num_added_tokens; i++) {
+        const char *s = spec->added_tokens[i].content;
+        size_t slen = spec->added_tokens[i].content_len;
+        int32_t cur = 0;
+        for (size_t j = 0; j < slen; j++) {
+            uint8_t ch = (uint8_t)s[j];
+            int32_t child = t->nodes[cur].first_child;
+            while (child >= 0 && t->nodes[child].byte_ch != ch) {
+                child = t->nodes[child].next_sibling;
+            }
+            if (child < 0) {
+                hbi_status st = trie_add_node(a, t, ch, &child);
+                if (st != HBI_OK) {
+                    hbi_hf_added_trie_destroy(a, t);
+                    return st;
+                }
+                t->nodes[child].next_sibling = t->nodes[cur].first_child;
+                t->nodes[cur].first_child = child;
+            }
+            cur = child;
+        }
+        if (t->nodes[cur].tok_idx < 0) {
+            t->nodes[cur].tok_idx = (int32_t)i;
+        }
+    }
+
+    spec->added_trie = t;
+    return HBI_OK;
+}
+
+void hbi_hf_added_trie_destroy(hbi_allocator *a, hbi_hf_added_trie *trie) {
+    if (!trie) {
+        return;
+    }
+    if (a) {
+        hbi_free(a, trie->nodes);
+        hbi_free(a, trie);
+    }
+}
+
+/* ── Pre-tokenizer + ByteLevel segment encoding ──────────────────────────── */
+
+typedef struct encode_chunk_ctx {
+    const hbi_hf_tokenizer_spec *spec;
+    hbi_hf_bpe_cache *cache;
+    hbi_token_sequence *out_seq;
+} encode_chunk_ctx;
+
+static hbi_status on_pretok_chunk(const char *chunk, size_t len, void *ud) {
+    encode_chunk_ctx *ctx = (encode_chunk_ctx *)ud;
+    return hbi_bpe_encode_chunk(ctx->spec, (const uint8_t *)chunk, len, ctx->cache, ctx->out_seq);
+}
+
+static hbi_status encode_segment_with_step(const hbi_hf_tokenizer_spec *spec,
+                                           const hbi_hf_pipeline_step *step, const char *text,
+                                           size_t len, encode_chunk_ctx *ectx) {
+    if (len == 0u) {
+        return HBI_OK;
+    }
+    switch (step->kind) {
+    case HBI_HF_STEP_NONE:
+        return hbi_bpe_encode_chunk(spec, (const uint8_t *)text, len, ectx->cache, ectx->out_seq);
+
+    case HBI_HF_STEP_BYTE_LEVEL: {
+        const char *in_ptr = text;
+        size_t in_len = len;
+        char *prefixed = NULL;
+        if (step->add_prefix_space && text[0] != ' ') {
+            prefixed = (char *)hbi_alloc(spec->allocator, len + 2u, 0, HBI_MEM_SCRATCH);
+            if (!prefixed) {
+                return HBI_ERR_SET(HBI_ERR_OOM, 0, "pretok: add_prefix_space OOM");
+            }
+            prefixed[0] = ' ';
+            memcpy(prefixed + 1u, text, len);
+            prefixed[len + 1u] = '\0';
+            in_ptr = prefixed;
+            in_len = len + 1u;
+        }
+        hbi_status st;
+        if (step->use_regex) {
+            st = hbi_pretok_split_pattern(HBI_HF_PAT_GPT2, NULL, in_ptr, in_len, on_pretok_chunk,
+                                          ectx);
+        } else {
+            st = hbi_bpe_encode_chunk(spec, (const uint8_t *)in_ptr, in_len, ectx->cache,
+                                      ectx->out_seq);
+        }
+        if (prefixed) {
+            hbi_free(spec->allocator, prefixed);
+        }
+        return st;
+    }
+
+    case HBI_HF_STEP_SPLIT:
+        return hbi_pretok_split_pattern(step->pattern_id, step->pattern, text, len,
+                                        on_pretok_chunk, ectx);
+
+    case HBI_HF_STEP_SEQUENCE: {
+        bool add_prefix = false;
+        bool has_split = false;
+        const hbi_hf_pipeline_step *split_step = NULL;
+        bool bl_use_regex = false;
+
+        for (size_t i = 0; i < step->num_children; i++) {
+            const hbi_hf_pipeline_step *c = &step->children[i];
+            if (c->kind == HBI_HF_STEP_BYTE_LEVEL) {
+                if (c->add_prefix_space) {
+                    add_prefix = true;
+                }
+                if (c->use_regex && !has_split) {
+                    bl_use_regex = true;
+                }
+            } else if (c->kind == HBI_HF_STEP_SPLIT) {
+                has_split = true;
+                split_step = c;
+            } else if (c->kind != HBI_HF_STEP_NONE) {
+                return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
+                                   "pretok: unsupported step inside Sequence");
+            }
+        }
+
+        const char *in_ptr = text;
+        size_t in_len = len;
+        char *prefixed = NULL;
+        if (add_prefix && text[0] != ' ') {
+            prefixed = (char *)hbi_alloc(spec->allocator, len + 2u, 0, HBI_MEM_SCRATCH);
+            if (!prefixed) {
+                return HBI_ERR_SET(HBI_ERR_OOM, 0, "pretok: seq add_prefix_space OOM");
+            }
+            prefixed[0] = ' ';
+            memcpy(prefixed + 1u, text, len);
+            prefixed[len + 1u] = '\0';
+            in_ptr = prefixed;
+            in_len = len + 1u;
+        }
+
+        hbi_status st;
+        if (has_split) {
+            st = hbi_pretok_split_pattern(split_step->pattern_id, split_step->pattern, in_ptr,
+                                          in_len, on_pretok_chunk, ectx);
+        } else if (bl_use_regex) {
+            st = hbi_pretok_split_pattern(HBI_HF_PAT_GPT2, NULL, in_ptr, in_len, on_pretok_chunk,
+                                          ectx);
+        } else {
+            st = hbi_bpe_encode_chunk(spec, (const uint8_t *)in_ptr, in_len, ectx->cache,
+                                      ectx->out_seq);
+        }
+        if (prefixed) {
+            hbi_free(spec->allocator, prefixed);
+        }
+        return st;
+    }
+
+    default:
+        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "pretok: unsupported pre_tokenizer kind");
+    }
+}
+
+hbi_status hbi_hf_encode_with_options(const hbi_hf_tokenizer_spec *spec, const char *text,
+                                      size_t len, hbi_hf_bpe_cache *cache,
+                                      bool add_special_tokens, bool parse_special,
+                                      hbi_token_sequence *out_seq) {
+    if (!spec || (!text && len > 0u) || !out_seq) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hf_encode: NULL arg");
+    }
+
+    if (add_special_tokens && (spec->post_has_bos || spec->cfg_add_bos_token)) {
+        hbi_token_id bos =
+            spec->post_has_bos ? spec->post_bos_id : spec->cfg_bos_id;
+        if (bos != HBI_TOKEN_INVALID_ID) {
+            hbi_status st = hbi_token_sequence_append(out_seq, bos);
+            if (st != HBI_OK) {
+                return st;
+            }
+        }
+    }
+
+    encode_chunk_ctx ectx = {.spec = spec, .cache = cache, .out_seq = out_seq};
+    const hbi_hf_added_trie *trie = spec->added_trie;
+    size_t pos = 0u;
+    size_t seg_start = 0u;
+
+    while (pos < len) {
+        int32_t best_idx = -1;
+        size_t best_end = pos;
+
+        if (trie) {
+            int32_t cur = 0;
+            for (size_t j = pos; j < len; j++) {
+                uint8_t ch = (uint8_t)text[j];
+                int32_t child = trie->nodes[cur].first_child;
+                while (child >= 0 && trie->nodes[child].byte_ch != ch) {
+                    child = trie->nodes[child].next_sibling;
+                }
+                if (child < 0) {
+                    break;
+                }
+                cur = child;
+                int32_t tidx = trie->nodes[cur].tok_idx;
+                if (tidx >= 0) {
+                    const hbi_hf_added_token *at = &spec->added_tokens[tidx];
+                    if (at->special && !parse_special) {
+                        continue;
+                    }
+                    if (at->single_word) {
+                        if (pos > 0u && is_word_cp(prev_cp(text, 0u, pos))) {
+                            continue;
+                        }
+                        if (j + 1u < len && is_word_cp(next_cp(text, len, j + 1u))) {
+                            continue;
+                        }
+                    }
+                    best_idx = tidx;
+                    best_end = j + 1u;
+                }
+            }
+        }
+
+        if (best_idx >= 0) {
+            const hbi_hf_added_token *at = &spec->added_tokens[best_idx];
+            size_t seg_end = pos;
+            if (at->lstrip) {
+                while (seg_end > seg_start) {
+                    decoded_cp pcp = prev_cp(text, seg_start, seg_end);
+                    if (!cp_is_space(pcp)) {
+                        break;
+                    }
+                    seg_end -= pcp.bytes;
+                }
+            }
+            if (seg_end > seg_start) {
+                hbi_status st = encode_segment_with_step(spec, &spec->pre_tokenizer,
+                                                         text + seg_start, seg_end - seg_start,
+                                                         &ectx);
+                if (st != HBI_OK) {
+                    return st;
+                }
+            }
+
+            hbi_status st = hbi_token_sequence_append(out_seq, at->id);
+            if (st != HBI_OK) {
+                return st;
+            }
+
+            pos = best_end;
+            if (at->rstrip) {
+                while (pos < len) {
+                    decoded_cp ncp = next_cp(text, len, pos);
+                    if (!cp_is_space(ncp)) {
+                        break;
+                    }
+                    pos += ncp.bytes;
+                }
+            }
+            seg_start = pos;
+        } else {
+            pos++;
+        }
+    }
+
+    if (len > seg_start) {
+        hbi_status st = encode_segment_with_step(spec, &spec->pre_tokenizer, text + seg_start,
+                                                 len - seg_start, &ectx);
+        if (st != HBI_OK) {
+            return st;
+        }
+    }
+
+    if (add_special_tokens && (spec->post_has_eos || spec->cfg_add_eos_token)) {
+        hbi_token_id eos =
+            spec->post_has_eos ? spec->post_eos_id : spec->cfg_eos_id;
+        if (eos != HBI_TOKEN_INVALID_ID) {
+            hbi_status st = hbi_token_sequence_append(out_seq, eos);
+            if (st != HBI_OK) {
+                return st;
+            }
+        }
+    }
+
+    return HBI_OK;
+}

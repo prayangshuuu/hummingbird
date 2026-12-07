@@ -109,10 +109,13 @@ typedef struct hbi_hf_tokenizer_vtable {
     const hbi_hf_tokenizer_spec *spec;
 } hbi_hf_tokenizer_vtable;
 
+typedef struct hbi_hf_added_trie hbi_hf_added_trie;
+
 struct hbi_hf_tokenizer_spec {
     hbi_hf_tokenizer_vtable bpe_handle;
     hbi_allocator *allocator;
     hbi_vocabulary *vocab;
+    hbi_hf_added_trie *added_trie;
 
     char *model_type;
     bool byte_fallback;
@@ -186,6 +189,23 @@ hbi_status hbi_bpe_encode_chunk(const hbi_hf_tokenizer_spec *spec, const uint8_t
 hbi_status hbi_bpe_decode(const hbi_hf_tokenizer_spec *spec, const hbi_token_id *tokens,
                           uint32_t token_count, bool skip_special, char *out_text,
                           size_t out_capacity, size_t *out_len);
+
+/* Pre-tokenization & added-token splitting (PROMT 17). */
+typedef hbi_status (*hbi_pretok_chunk_fn)(const char *chunk, size_t len, void *ud);
+
+hbi_status hbi_pretok_split_pattern(hbi_hf_split_pattern_id pat_id, const char *raw_pat,
+                                    const char *text, size_t len, hbi_pretok_chunk_fn cb,
+                                    void *ud);
+
+/* Encode full text using the spec's pipeline + added-token trie. */
+hbi_status hbi_hf_encode_with_options(const hbi_hf_tokenizer_spec *spec, const char *text,
+                                      size_t len, hbi_hf_bpe_cache *cache,
+                                      bool add_special_tokens, bool parse_special,
+                                      hbi_token_sequence *out_seq);
+
+/* Build/destroy the added-token trie stored on spec (internal). */
+hbi_status hbi_hf_added_trie_build(hbi_hf_tokenizer_spec *spec);
+void hbi_hf_added_trie_destroy(hbi_allocator *a, hbi_hf_added_trie *trie);
 
 /* Exposed for internal initialization by tokenizer_hf_load. */
 hbi_status hbi_hf_bpe_init_handle(hbi_hf_tokenizer_spec *spec);

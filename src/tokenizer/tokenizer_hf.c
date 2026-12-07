@@ -75,6 +75,7 @@ void hbi_hf_tokenizer_spec_destroy(hbi_hf_tokenizer_spec *spec) {
         return;
     }
     hbi_allocator *a = spec->allocator;
+    hbi_hf_added_trie_destroy(a, spec->added_trie);
     hbi_vocabulary_destroy(spec->vocab);
     hbi_free(a, spec->model_type);
     hbi_free(a, spec->unk_token);
@@ -856,6 +857,18 @@ hbi_status hbi_tokenizer_hf_load(const char *path_or_dir, hbi_allocator *allocat
         spec->cfg_eos_id = spec->post_eos_id;
     }
 
+    st = hbi_hf_added_trie_build(spec);
+    if (st != HBI_OK) {
+        hbi_hf_tokenizer_spec_destroy(spec);
+        return st;
+    }
+
+    st = hbi_hf_bpe_init_handle(spec);
+    if (st != HBI_OK) {
+        hbi_hf_tokenizer_spec_destroy(spec);
+        return st;
+    }
+
     *out = spec;
-    return hbi_hf_bpe_init_handle(spec);
+    return HBI_OK;
 }

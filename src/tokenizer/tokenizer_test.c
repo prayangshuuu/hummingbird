@@ -1,6 +1,7 @@
 /* tokenizer_test.c — comprehensive tests for the Tokenizer Framework (RFC-013). */
 #include "tokenizer/tokenizer_internal.h"
 #include "tokenizer/tokenizer_hf.h"
+#include "tokenizer/unicode_tables.h"
 
 #include "hbi_test.h"
 #include "json/json.h"
@@ -949,6 +950,194 @@ static void test_bpe_throughput_1mb(void) {
     hbi_hf_tokenizer_spec_destroy(spec);
 }
 
+static void test_unicode_tables(void) {
+    HBI_CHECK(hbi_unicode_is_lu('A') && !hbi_unicode_is_lu('a'));
+    HBI_CHECK(hbi_unicode_is_ll('z') && !hbi_unicode_is_ll('Z'));
+    HBI_CHECK(hbi_unicode_is_letter('A') && hbi_unicode_is_letter('z'));
+    HBI_CHECK(hbi_unicode_is_letter(0x00E9u)); /* 'é' */
+    HBI_CHECK(hbi_unicode_is_letter(0x4E2Du)); /* '中' */
+    HBI_CHECK(hbi_unicode_is_lo(0x4E2Du));
+    HBI_CHECK(hbi_unicode_is_number('7') && hbi_unicode_is_number(0x2160u)); /* Roman I */
+    HBI_CHECK(hbi_unicode_is_space(' ') && hbi_unicode_is_space('\n') &&
+              hbi_unicode_is_space(0x00A0u) && hbi_unicode_is_space(0x2003u));
+    HBI_CHECK(!hbi_unicode_is_letter(0x1F600u) && !hbi_unicode_is_number(0x1F600u) &&
+              !hbi_unicode_is_space(0x1F600u));
+}
+
+typedef struct split_collector {
+    char chunks[64][128];
+    uint32_t count;
+} split_collector;
+
+static hbi_status collect_split_chunk(const char *chunk, size_t len, void *ud) {
+    split_collector *c = (split_collector *)ud;
+    if (c->count >= 64u || len >= 128u) {
+        return HBI_ERR_INVALID_ARG;
+    }
+    memcpy(c->chunks[c->count], chunk, len);
+    c->chunks[c->count][len] = '\0';
+    c->count++;
+    return HBI_OK;
+}
+
+static void test_pretok_scanners_oracle(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_file_map *map = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_map_open(&map, "tests/fixtures/pretok_cases.json"), HBI_OK);
+    hbi_json_value *root = NULL;
+    HBI_CHECK_EQ_INT(
+        hbi_json_parse((const char *)hbi_file_map_data(map), hbi_file_map_size(map), alloc, &root),
+        HBI_OK);
+    hbi_file_map_close(map);
+
+    const hbi_json_value *cases = hbi_json_object_get(root, "cases");
+    HBI_CHECK(hbi_json_is_array(cases));
+
+    struct {
+        const char *key;
+        hbi_hf_split_pattern_id pat;
+    } variants[] = {
+        {"gpt2", HBI_HF_PAT_GPT2},
+        {"llama3", HBI_HF_PAT_LLAMA3},
+        {"qwen2", HBI_HF_PAT_QWEN2},
+    };
+
+    for (size_t i = 0; i < hbi_json_array_count(cases); i++) {
+        const hbi_json_value *c = hbi_json_array_at(cases, i);
+        const char *text = hbi_json_as_string(hbi_json_object_get(c, "text"));
+        HBI_CHECK(text != NULL);
+
+        for (size_t v = 0; v < 3; v++) {
+            const hbi_json_value *arr = hbi_json_object_get(c, variants[v].key);
+            HBI_CHECK(hbi_json_is_array(arr));
+            split_collector col;
+            memset(&col, 0, sizeof(col));
+            HBI_CHECK_EQ_INT(hbi_pretok_split_pattern(variants[v].pat, NULL, text, strlen(text),
+                                                      collect_split_chunk, &col),
+                             HBI_OK);
+            HBI_CHECK_EQ_INT((int)col.count, (int)hbi_json_array_count(arr));
+            for (uint32_t j = 0; j < col.count; j++) {
+                const char *exp = hbi_json_as_string(hbi_json_array_at(arr, j));
+                HBI_CHECK(exp != NULL);
+                HBI_CHECK_STR_EQ(col.chunks[j], exp);
+            }
+        }
+    }
+
+    /* Unknown pattern returns HBI_ERR_UNSUPPORTED printing the pattern. */
+    split_collector col;
+    memset(&col, 0, sizeof(col));
+    HBI_CHECK_EQ_INT(hbi_pretok_split_pattern(HBI_HF_PAT_OTHER, "custom_[0-9]+", "123", 3,
+                                              collect_split_chunk, &col),
+                     HBI_ERR_UNSUPPORTED);
+    char ebuf[256];
+    hbi_error_format(ebuf, sizeof(ebuf));
+    HBI_CHECK(strstr(ebuf, "custom_[0-9]+") != NULL);
+
+    hbi_json_free(root, alloc);
+}
+
+static void test_added_token_splitting_and_flags(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    const char *tmp = HB_TEST_TMP_DIR "/tok_added_flags.json";
+    FILE *f = fopen(tmp, "wb");
+    HBI_CHECK(f != NULL);
+    const char *json =
+        "{\"added_tokens\":["
+        "{\"id\":256,\"content\":\"<|im|>\",\"special\":true,\"lstrip\":false,\"rstrip\":false,"
+        "\"normalized\":false,\"single_word\":false},"
+        "{\"id\":257,\"content\":\"<|im_start|>\",\"special\":true,\"lstrip\":true,\"rstrip\":true,"
+        "\"normalized\":false,\"single_word\":false},"
+        "{\"id\":258,\"content\":\"kw\",\"special\":false,\"lstrip\":false,\"rstrip\":false,"
+        "\"normalized\":false,\"single_word\":true}"
+        "],"
+        "\"normalizer\":null,"
+        "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,"
+        "\"trim_offsets\":true,\"use_regex\":true},"
+        "\"post_processor\":null,"
+        "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,"
+        "\"use_regex\":false},";
+    HBI_CHECK(fwrite(json, 1, strlen(json), f) == strlen(json));
+
+    /* Write 256 byte-level entries for vocab so any fallback splits cleanly. */
+    fprintf(f, "\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    for (int b = 0; b < 256; b++) {
+        uint16_t cp = 0;
+        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)) {
+            cp = (uint16_t)b;
+        } else {
+            int n = 0;
+            for (int k = 0; k < b; k++) {
+                if (!((k >= 33 && k <= 126) || (k >= 161 && k <= 172) || (k >= 174 && k <= 255))) {
+                    n++;
+                }
+            }
+            cp = (uint16_t)(256 + n);
+        }
+        char sym[8];
+        if (cp == '"') {
+            snprintf(sym, sizeof(sym), "\\\"");
+        } else if (cp == '\\') {
+            snprintf(sym, sizeof(sym), "\\\\");
+        } else if (cp <= 0x7Fu) {
+            sym[0] = (char)cp;
+            sym[1] = '\0';
+        } else {
+            sym[0] = (char)(0xC0u | (cp >> 6u));
+            sym[1] = (char)(0x80u | (cp & 0x3Fu));
+            sym[2] = '\0';
+        }
+        fprintf(f, "%s\"%s\":%d", b > 0 ? "," : "", sym, b);
+    }
+    fprintf(f, "},\"merges\":[]}}");
+    fclose(f);
+
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_OK);
+
+    hbi_token_sequence *seq = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq, alloc), HBI_OK);
+
+    /* 1. Longest match (<|im_start|> over <|im|>) + lstrip/rstrip trims surrounding spaces. */
+    const char *s1 = "hi   <|im_start|>   go";
+    HBI_CHECK_EQ_INT(
+        hbi_hf_encode_with_options(spec, s1, strlen(s1), NULL, false, true, seq), HBI_OK);
+    /* Expect: 'h','i', 257 (<|im_start|>), 'g','o' (spaces stripped around 257). */
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), 5);
+    HBI_CHECK_EQ_INT(hbi_token_sequence_get(seq, 2), 257u);
+
+    /* 2. parse_special = false treats <|im_start|> as plain text (no 257 token). */
+    hbi_token_sequence_clear(seq);
+    HBI_CHECK_EQ_INT(
+        hbi_hf_encode_with_options(spec, s1, strlen(s1), NULL, false, false, seq), HBI_OK);
+    HBI_CHECK(hbi_token_sequence_count(seq) > 5u);
+    for (uint32_t i = 0; i < hbi_token_sequence_count(seq); i++) {
+        HBI_CHECK(hbi_token_sequence_get(seq, i) != 257u);
+    }
+
+    /* 3. single_word=true matches " kw!" -> 258, but rejects "mykw" -> separate bytes. */
+    hbi_token_sequence_clear(seq);
+    const char *s2 = "a kw!";
+    HBI_CHECK_EQ_INT(
+        hbi_hf_encode_with_options(spec, s2, strlen(s2), NULL, false, true, seq), HBI_OK);
+    /* 'a',' ', 258 (kw), '!' */
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), 4);
+    HBI_CHECK_EQ_INT(hbi_token_sequence_get(seq, 2), 258u);
+
+    hbi_token_sequence_clear(seq);
+    const char *s3 = "mykw";
+    HBI_CHECK_EQ_INT(
+        hbi_hf_encode_with_options(spec, s3, strlen(s3), NULL, false, true, seq), HBI_OK);
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), 4);
+    for (uint32_t i = 0; i < 4; i++) {
+        HBI_CHECK(hbi_token_sequence_get(seq, i) != 258u);
+    }
+
+    hbi_token_sequence_destroy(seq);
+    hbi_hf_tokenizer_spec_destroy(spec);
+    remove(tmp);
+}
+
 /* ── main ─────────────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -1008,6 +1197,11 @@ int main(void) {
     HBI_RUN(test_bpe_ignore_merges_and_skip_special);
     HBI_RUN(test_bpe_utf8_roundtrip_1000);
     HBI_RUN(test_bpe_throughput_1mb);
+
+    /* PROMT 17: Unicode tables, regex-free pre-tokenizers, added-token splitting. */
+    HBI_RUN(test_unicode_tables);
+    HBI_RUN(test_pretok_scanners_oracle);
+    HBI_RUN(test_added_token_splitting_and_flags);
 
     return HBI_TEST_END();
 }

@@ -226,14 +226,77 @@ def build_tok_bytelevel() -> dict[str, bytes]:
         "chat_template": "{% for m in messages %}{{ m['role'] + ': ' + m['content'] + '\n' }}{% endfor %}",
     }
 
-    # Pure-Python byte-level BPE (whole-chunk baseline for PROMT 16)
+    # Pure-Python GPT-2 pretokenizer + byte-level BPE (for PROMT 17+)
+    import unicodedata
+
+    ws_cps = frozenset(
+        list(range(0x0009, 0x000E))
+        + [0x0020, 0x0085, 0x00A0, 0x1680]
+        + list(range(0x2000, 0x200B))
+        + [0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
+    )
+
+    def is_let(ch: str) -> bool:
+        return unicodedata.category(ch)[0] == "L"
+
+    def is_num(ch: str) -> bool:
+        return unicodedata.category(ch)[0] == "N"
+
+    def is_ws(ch: str) -> bool:
+        return ord(ch) in ws_cps
+
+    def py_pretok_gpt2(s: str) -> list[str]:
+        out: list[str] = []
+        pos = 0
+        n = len(s)
+        while pos < n:
+            matched = None
+            for c in ("'s", "'t", "'re", "'ve", "'m", "'ll", "'d"):
+                if s.startswith(c, pos):
+                    matched = c
+                    break
+            if matched is not None:
+                out.append(matched)
+                pos += len(matched)
+                continue
+            p = pos + 1 if (s[pos] == " " and pos + 1 < n) else pos
+            if is_let(s[p]):
+                end = p + 1
+                while end < n and is_let(s[end]):
+                    end += 1
+                out.append(s[pos:end])
+                pos = end
+                continue
+            if is_num(s[p]):
+                end = p + 1
+                while end < n and is_num(s[end]):
+                    end += 1
+                out.append(s[pos:end])
+                pos = end
+                continue
+            if not is_ws(s[p]) and not is_let(s[p]) and not is_num(s[p]):
+                end = p + 1
+                while end < n and not is_ws(s[end]) and not is_let(s[end]) and not is_num(s[end]):
+                    end += 1
+                out.append(s[pos:end])
+                pos = end
+                continue
+            end = pos
+            while end < n and is_ws(s[end]):
+                end += 1
+            if end < n and (end - pos) >= 2:
+                end -= 1
+            out.append(s[pos:end])
+            pos = end
+        return out
+
     merge_ranks: dict[tuple[str, str], int] = {}
     for rank, m in enumerate(merges):
         a, b = m.split(" ")
         merge_ranks[(a, b)] = rank
 
-    def py_bpe_encode_chunk(text: str) -> list[int]:
-        raw = text.encode("utf-8")
+    def py_bpe_encode_chunk(chunk_text: str) -> list[int]:
+        raw = chunk_text.encode("utf-8")
         if not raw:
             return []
         syms = [b2u[b] for b in raw]
@@ -250,6 +313,12 @@ def build_tok_bytelevel() -> dict[str, bytes]:
             syms = syms[:best_idx] + [syms[best_idx] + syms[best_idx + 1]] + syms[best_idx + 2 :]
         return [vocab[s] for s in syms]
 
+    def py_encode_text(text: str) -> list[int]:
+        ids: list[int] = []
+        for ch in py_pretok_gpt2(text):
+            ids.extend(py_bpe_encode_chunk(ch))
+        return ids
+
     test_strings = [
         "hello",
         "hello world",
@@ -261,7 +330,7 @@ def build_tok_bytelevel() -> dict[str, bytes]:
         "hello 中文 😀 and the cats!",
         "    \n\n",
     ]
-    expected_cases = [{"text": s, "ids": py_bpe_encode_chunk(s)} for s in test_strings]
+    expected_cases = [{"text": s, "ids": py_encode_text(s)} for s in test_strings]
 
     return {
         "tokenizer.json": (json.dumps(tok_json, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),

@@ -1,6 +1,13 @@
 # hb_tokenizer — Tokenizer Framework: text↔token conversion, vocabulary,
 # encoding/decoding pipelines, and plugin registry (RFC-013).
-add_library(hb_tokenizer STATIC tokenizer.c tokenizer_hf.c tokenizer_bpe.c tokenizer_mock.c)
+add_library(hb_tokenizer STATIC
+    tokenizer.c
+    tokenizer_hf.c
+    tokenizer_bpe.c
+    tokenizer_pretok.c
+    unicode_tables.c
+    tokenizer_mock.c
+)
 add_library(hummingbird::tokenizer ALIAS hb_tokenizer)
 
 target_include_directories(hb_tokenizer

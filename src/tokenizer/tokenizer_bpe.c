@@ -508,8 +508,8 @@ static hbi_status hf_bpe_encode(const hbi_tokenizer *self, const hbi_vocabulary 
         return HBI_ERR_SET(HBI_ERR_STATE, 0,
                            "hf_bpe encode: missing spec (create via hbi_tokenizer_hf_manager_create)");
     }
-    /* PROMT 16 baseline: single whole-input chunk; PROMT 17 plugs in pre-tokenizer + added split. */
-    return hbi_bpe_encode_chunk(spec, (const uint8_t *)text, text_len, cache, out_seq);
+    /* Full HF pipeline: added/special-token trie splitting -> pre-tokenizer -> BPE chunks. */
+    return hbi_hf_encode_with_options(spec, text, text_len, cache, true, true, out_seq);
 }
 
 static hbi_status hf_bpe_decode(const hbi_tokenizer *self, const hbi_vocabulary *vocab,
