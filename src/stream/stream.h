@@ -36,7 +36,8 @@ typedef enum {
     HB_RESIDENCY_EVICTED,    // Not in RAM/VRAM
     HB_RESIDENCY_IN_TRANSIT, // Being loaded/moved
     HB_RESIDENCY_RESIDENT,   // Ready for use
-    HB_RESIDENCY_PINNED      // Locked in memory, cannot be evicted
+    HB_RESIDENCY_PINNED,     // Locked in memory, cannot be evicted
+    HB_RESIDENCY_ERROR       // Failed to load/move
 } hbi_residency_status_t;
 
 // ── Telemetry & Statistics ──

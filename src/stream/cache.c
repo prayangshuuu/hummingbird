@@ -7,25 +7,30 @@
 #include "threadpool/threadpool.h"
 #include <stdlib.h>
 
-void hbi_stream_io_worker_read(void *arg) {
-    // Note: In a real threadpool, this would receive the block or a job context.
-    // We assume arg is a pointer to an array containing [engine, block] or we retrieve engine
-    // globally. For this prototype, we'll assume arg points to block, but we need engine for
-    // budgets. Let's modify the signature or use a global. Wait, we can't change signature without
-    // breaking. I will redefine the job structure to pass engine as well. Actually, I can store
-    // engine pointer inside the block temporarily or create a struct. Let's assume hbi_stream_block
-    // has a pointer to its parent engine, or we pass a wrapper. For now, I will modify the
-    // threadpool submit in prefetch to pass a custom struct.
+static void block_fail_io(hbi_stream_block *block, hbi_status err) {
+    hbi_mutex_lock(block->mutex);
+    block->status = HB_RESIDENCY_ERROR;
+    block->last_error = err;
+    hbi_cond_broadcast(block->cond);
+    hbi_mutex_unlock(block->mutex);
+}
 
+void hbi_stream_io_worker_read(void *arg) {
     hbi_stream_block *block = (hbi_stream_block *)arg;
     if (!block || !block->engine)
         return;
 
     hbi_stream_engine *engine = block->engine;
+    if (!block->entry) {
+        block_fail_io(block, HBI_ERR_INVALID_ARG);
+        return;
+    }
 
-    if (!block->ram_ptr) {
-        size_t needed_size = block->entry->byte_size;
+    size_t needed_size = block->entry->byte_size;
+    void *buf = block->ram_ptr;
+    bool allocated_here = false;
 
+    if (!buf) {
         hbi_mutex_lock(engine->global_mutex);
 
         while (engine->ram_usage + needed_size > engine->ram_capacity) {
@@ -34,23 +39,57 @@ void hbi_stream_io_worker_read(void *arg) {
             }
         }
 
-        block->ram_ptr = hbi_alloc(hbi_allocator_system(), needed_size,
-                                   block->entry->required_alignment, HBI_MEM_WEIGHTS);
-        if (block->ram_ptr) {
+        buf = hbi_alloc(hbi_allocator_system(), needed_size, block->entry->required_alignment,
+                        HBI_MEM_WEIGHTS);
+        if (buf) {
             engine->ram_usage += needed_size;
-            engine->stats.disk_bytes_read += needed_size;
+            allocated_here = true;
         }
 
         hbi_mutex_unlock(engine->global_mutex);
+
+        if (!buf) {
+            block_fail_io(block, HBI_ERR_OOM);
+            return;
+        }
     }
 
-    if (block->ram_ptr && block->handler && block->handler->read_tensor_data) {
-        block->handler->read_tensor_data(block->file_path, block->entry, block->ram_ptr,
-                                         block->entry->byte_size);
+    hbi_status io_st = HBI_OK;
+    if (!block->handler || !block->handler->read_tensor_data) {
+        io_st = HBI_ERR_INVALID_ARG;
+    } else {
+        io_st = block->handler->read_tensor_data(block->file_path, block->entry, buf, needed_size);
     }
+
+    if (io_st != HBI_OK) {
+        if (allocated_here) {
+            hbi_mutex_lock(engine->global_mutex);
+            if (engine->ram_usage >= needed_size) {
+                engine->ram_usage -= needed_size;
+            }
+            hbi_mutex_unlock(engine->global_mutex);
+            hbi_free(hbi_allocator_system(), buf);
+            buf = NULL;
+        }
+        hbi_mutex_lock(block->mutex);
+        if (allocated_here) {
+            block->ram_ptr = NULL;
+        }
+        block->status = HB_RESIDENCY_ERROR;
+        block->last_error = io_st;
+        hbi_cond_broadcast(block->cond);
+        hbi_mutex_unlock(block->mutex);
+        return;
+    }
+
+    hbi_mutex_lock(engine->global_mutex);
+    engine->stats.disk_bytes_read += needed_size;
+    hbi_mutex_unlock(engine->global_mutex);
 
     hbi_mutex_lock(block->mutex);
+    block->ram_ptr = buf;
     block->status = HB_RESIDENCY_RESIDENT;
+    block->last_error = HBI_OK;
     hbi_cond_broadcast(block->cond);
     hbi_mutex_unlock(block->mutex);
 }
@@ -116,15 +155,24 @@ hbi_status hbi_stream_prefetch(hbi_stream_engine *engine, hbi_stream_block *bloc
     if (!engine || !block)
         return HBI_ERR_INVALID_ARG;
 
+    hbi_status submit_st = HBI_OK;
     hbi_mutex_lock(block->mutex);
-    if (block->status == HB_RESIDENCY_EVICTED) {
+    if (block->status == HB_RESIDENCY_EVICTED || block->status == HB_RESIDENCY_ERROR) {
+        hbi_memory_tier_t prev_tier = block->current_tier;
         block->status = HB_RESIDENCY_IN_TRANSIT;
         block->current_tier = target_tier;
-        hbi_threadpool_submit(engine->io_pool, hbi_stream_io_worker_read, block);
+        block->last_error = HBI_OK;
+        submit_st = hbi_threadpool_submit(engine->io_pool, hbi_stream_io_worker_read, block);
+        if (submit_st != HBI_OK) {
+            block->status = HB_RESIDENCY_EVICTED;
+            block->current_tier = prev_tier;
+            block->last_error = submit_st;
+            hbi_cond_broadcast(block->cond);
+        }
     }
     hbi_mutex_unlock(block->mutex);
 
-    return HBI_OK;
+    return submit_st;
 }
 
 hbi_status hbi_stream_await(hbi_stream_engine *engine, hbi_stream_block *block,
@@ -138,9 +186,27 @@ hbi_status hbi_stream_await(hbi_stream_engine *engine, hbi_stream_block *block,
         hbi_cond_wait(block->cond, block->mutex);
     }
 
-    if (block->status == HB_RESIDENCY_EVICTED) {
+    switch (block->status) {
+    case HB_RESIDENCY_RESIDENT:
+    case HB_RESIDENCY_PINNED:
+        break;
+    case HB_RESIDENCY_EVICTED:
         hbi_mutex_unlock(block->mutex);
-        return HBI_ERR_STATE;
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "stream_await: block is evicted");
+    case HB_RESIDENCY_ERROR: {
+        hbi_status err = block->last_error != HBI_OK ? block->last_error : HBI_ERR_IO;
+        hbi_mutex_unlock(block->mutex);
+        return err;
+    }
+    case HB_RESIDENCY_IN_TRANSIT:
+    default:
+        hbi_mutex_unlock(block->mutex);
+        return HBI_ERR_SET(HBI_ERR_INTERNAL, 0, "stream_await: unexpected residency status");
+    }
+
+    if (!block->ram_ptr || !block->entry) {
+        hbi_mutex_unlock(block->mutex);
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "stream_await: resident block has no buffer");
     }
 
     block->access_count++;

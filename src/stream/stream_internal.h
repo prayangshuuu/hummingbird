@@ -19,6 +19,7 @@ struct hbi_stream_block {
 
     hbi_residency_status_t status;
     hbi_memory_tier_t current_tier;
+    hbi_status last_error;
 
     void *ram_ptr;  // valid if in RAM or VRAM
     void *vram_ptr; // valid if in VRAM

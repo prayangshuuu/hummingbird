@@ -1,5 +1,6 @@
 #include "stream/stream.h"
 #include "common/common.h"
+#include "memory/memory.h"
 #include "platform/platform.h"
 #include "stream/stream_internal.h"
 #include <stdlib.h>
@@ -73,7 +74,7 @@ void hbi_stream_engine_destroy(hbi_stream_engine *engine) {
                     hbi_cond_destroy(block->cond);
                 }
                 if (block->ram_ptr) {
-                    hbi_aligned_free(block->ram_ptr);
+                    hbi_free(hbi_allocator_system(), block->ram_ptr);
                 }
                 free(block);
             }

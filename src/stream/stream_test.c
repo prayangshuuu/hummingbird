@@ -19,6 +19,15 @@ static hbi_status mock_read_tensor_data(const char *path, const hbi_tensor_entry
     return HBI_OK;
 }
 
+static hbi_status failing_read_tensor_data(const char *path, const hbi_tensor_entry *entry,
+                                           void *dst_buf, size_t dst_cap) {
+    (void)path;
+    (void)entry;
+    (void)dst_buf;
+    (void)dst_cap;
+    return HBI_ERR_IO;
+}
+
 static void test_engine_lifecycle(void) {
     hbi_stream_engine *engine = NULL;
     HBI_CHECK_EQ_INT(
@@ -196,8 +205,7 @@ static void test_prefetch_and_await(void) {
     HBI_CHECK_EQ_INT(stats.disk_bytes_read, 64);
     HBI_CHECK_EQ_INT(stats.cache_hits, 1);
 
-    /* Explicit evict uses hbi_free(hbi_allocator_system(), ...), avoiding the
-     * hbi_aligned_free mismatch in hbi_stream_engine_destroy (PROMT 03). */
+    /* Explicit evict uses hbi_free(hbi_allocator_system(), ...). */
     HBI_CHECK_EQ_INT(hbi_stream_evict(engine, block), HBI_OK);
     HBI_CHECK_EQ_INT(block->status, HB_RESIDENCY_EVICTED);
 
@@ -205,15 +213,132 @@ static void test_prefetch_and_await(void) {
     hbi_threadpool_destroy(pool);
 }
 
-static void test_skipped_promt_03_cases(void) {
-    /* SKIPPED (PROMT 03):
-     * 1. hbi_stream_prefetch with NULL io_pool ignores submit failure after setting
-     *    HB_RESIDENCY_IN_TRANSIT, causing hbi_stream_await to deadlock (cache.c:123,137).
-     * 2. read_tensor_data error return is ignored in hbi_stream_io_worker_read (cache.c:48).
-     * 3. hbi_stream_engine_destroy frees ram_ptr with hbi_aligned_free while
-     *    hbi_stream_io_worker_read allocates via hbi_alloc(hbi_allocator_system()) (stream.c:76).
-     */
-    printf("  [skip] prefetch_null_io_pool / read_error / destroy_ram_ptr (deferred to PROMT 03)\n");
+static void test_prefetch_null_io_pool_fails_cleanly(void) {
+    hbi_stream_engine *engine = NULL;
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, NULL, &engine),
+                     HBI_OK);
+
+    hbi_shape shape;
+    HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){16}, 1), HBI_OK);
+
+    hbi_format_handler handler = {0};
+    handler.read_tensor_data = mock_read_tensor_data;
+
+    hbi_tensor_entry entry = {0};
+    entry.dtype = HBI_DTYPE_FP32;
+    entry.shape = shape;
+    entry.byte_size = 64;
+    entry.required_alignment = 16;
+
+    hbi_stream_block_desc desc = {
+        .tensor_id = 7,
+        .file_path = "mock.safetensors",
+        .handler = &handler,
+        .entry = &entry,
+        .dtype = HBI_DTYPE_FP32,
+        .shape = shape,
+        .initial_status = HB_RESIDENCY_EVICTED,
+        .initial_tier = HB_TIER_DISK,
+    };
+    hbi_stream_block *block = NULL;
+    HBI_CHECK_EQ_INT(hbi_stream_register_block(engine, &desc, &block), HBI_OK);
+
+    HBI_CHECK(hbi_stream_prefetch(engine, block, HB_TIER_RAM) != HBI_OK);
+    HBI_CHECK_EQ_INT(block->status, HB_RESIDENCY_EVICTED);
+
+    hbi_tensor out_tensor = {0};
+    HBI_CHECK(hbi_stream_await(engine, block, HB_TIER_RAM, &out_tensor) != HBI_OK);
+
+    hbi_stream_engine_destroy(engine);
+}
+
+static void test_read_failure_marks_error_and_await_fails(void) {
+    hbi_threadpool *pool = NULL;
+    HBI_CHECK_EQ_INT(hbi_threadpool_create(&pool, 1, 8), HBI_OK);
+
+    hbi_stream_engine *engine = NULL;
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, pool, &engine),
+                     HBI_OK);
+
+    hbi_shape shape;
+    HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){16}, 1), HBI_OK);
+
+    hbi_format_handler handler = {0};
+    handler.read_tensor_data = failing_read_tensor_data;
+
+    hbi_tensor_entry entry = {0};
+    entry.dtype = HBI_DTYPE_FP32;
+    entry.shape = shape;
+    entry.byte_size = 64;
+    entry.required_alignment = 16;
+
+    hbi_stream_block_desc desc = {
+        .tensor_id = 8,
+        .file_path = "mock.safetensors",
+        .handler = &handler,
+        .entry = &entry,
+        .dtype = HBI_DTYPE_FP32,
+        .shape = shape,
+        .initial_status = HB_RESIDENCY_EVICTED,
+        .initial_tier = HB_TIER_DISK,
+    };
+    hbi_stream_block *block = NULL;
+    HBI_CHECK_EQ_INT(hbi_stream_register_block(engine, &desc, &block), HBI_OK);
+
+    HBI_CHECK_EQ_INT(hbi_stream_prefetch(engine, block, HB_TIER_RAM), HBI_OK);
+
+    hbi_tensor out_tensor = {0};
+    HBI_CHECK_EQ_INT(hbi_stream_await(engine, block, HB_TIER_RAM, &out_tensor), HBI_ERR_IO);
+    HBI_CHECK_EQ_INT(block->status, HB_RESIDENCY_ERROR);
+    HBI_CHECK(block->ram_ptr == NULL);
+    HBI_CHECK_EQ_INT(engine->ram_usage, 0);
+    HBI_CHECK_EQ_INT(hbi_stream_get_stats(engine).disk_bytes_read, 0);
+
+    hbi_stream_engine_destroy(engine);
+    hbi_threadpool_destroy(pool);
+}
+
+static void test_destroy_resident_block_frees_ram_ptr(void) {
+    hbi_threadpool *pool = NULL;
+    HBI_CHECK_EQ_INT(hbi_threadpool_create(&pool, 1, 8), HBI_OK);
+
+    hbi_stream_engine *engine = NULL;
+    HBI_CHECK_EQ_INT(hbi_stream_engine_create(4096, 0, HB_CACHE_POLICY_LRU, pool, &engine),
+                     HBI_OK);
+
+    hbi_shape shape;
+    HBI_CHECK_EQ_INT(hbi_shape_init(&shape, (int64_t[]){16}, 1), HBI_OK);
+
+    hbi_format_handler handler = {0};
+    handler.read_tensor_data = mock_read_tensor_data;
+
+    hbi_tensor_entry entry = {0};
+    entry.dtype = HBI_DTYPE_FP32;
+    entry.shape = shape;
+    entry.byte_size = 64;
+    entry.required_alignment = 16;
+
+    hbi_stream_block_desc desc = {
+        .tensor_id = 9,
+        .file_path = "mock.safetensors",
+        .handler = &handler,
+        .entry = &entry,
+        .dtype = HBI_DTYPE_FP32,
+        .shape = shape,
+        .initial_status = HB_RESIDENCY_EVICTED,
+        .initial_tier = HB_TIER_DISK,
+    };
+    hbi_stream_block *block = NULL;
+    HBI_CHECK_EQ_INT(hbi_stream_register_block(engine, &desc, &block), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_stream_prefetch(engine, block, HB_TIER_RAM), HBI_OK);
+
+    hbi_tensor out_tensor = {0};
+    HBI_CHECK_EQ_INT(hbi_stream_await(engine, block, HB_TIER_RAM, &out_tensor), HBI_OK);
+    HBI_CHECK_EQ_INT(block->status, HB_RESIDENCY_RESIDENT);
+
+    /* Destroy while block is still resident (no prior evict) — must not crash or leak. */
+    hbi_stream_engine_destroy(engine);
+    hbi_threadpool_destroy(pool);
 }
 
 int main(void) {
@@ -225,6 +350,8 @@ int main(void) {
     HBI_RUN(test_pin_unpin);
     HBI_RUN(test_evict_lru);
     HBI_RUN(test_prefetch_and_await);
-    HBI_RUN(test_skipped_promt_03_cases);
+    HBI_RUN(test_prefetch_null_io_pool_fails_cleanly);
+    HBI_RUN(test_read_failure_marks_error_and_await_fails);
+    HBI_RUN(test_destroy_resident_block_frees_ram_ptr);
     return HBI_TEST_END();
 }

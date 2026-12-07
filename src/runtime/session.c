@@ -40,6 +40,10 @@ void hbi_session_pipeline_reset(hbi_runtime_session *s) {
         hbi_memory_plan_destroy(s->plan_memory);
         s->plan_memory = NULL;
     }
+    if (s->planner) {
+        hbi_memory_planner_destroy(s->planner);
+        s->planner = NULL;
+    }
     if (s->plan) {
         if (s->scheduler) {
             hbi_execution_plan_destroy(s->scheduler, s->plan);
@@ -194,6 +198,12 @@ void hbi_runtime_session_destroy(hbi_runtime_session *s) {
     if (s->model_ctx && s->adapter && s->adapter->destroy_context) {
         s->adapter->destroy_context(s->adapter, s->model_ctx);
         s->model_ctx = NULL;
+    }
+
+    /* Destroy Stream Engine. */
+    if (s->stream_engine) {
+        hbi_stream_engine_destroy(s->stream_engine);
+        s->stream_engine = NULL;
     }
 
     /* Destroy KV context, then manager. */

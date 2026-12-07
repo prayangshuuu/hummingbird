@@ -13,6 +13,8 @@ if(HB_BUILD_TESTS)
     add_executable(test_runtime runtime_test.c)
     target_link_libraries(test_runtime PRIVATE hb_runtime hb_test_support)
     hb_apply_common(test_runtime)
-    add_test(NAME runtime COMMAND test_runtime)
-    set_tests_properties(runtime PROPERTIES LABELS unit)
+    add_test(NAME runtime
+             COMMAND test_runtime
+             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    set_tests_properties(runtime PROPERTIES TIMEOUT 30 LABELS unit)
 endif()

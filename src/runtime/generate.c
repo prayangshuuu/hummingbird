@@ -120,14 +120,18 @@ hbi_status hbi_runtime_generate(hbi_runtime_session *s, const char *prompt,
 
     /* Initialise (or reset) the KV context for this sequence.
      * We use a conservative max_tokens = prefill + max_new_tokens.
-     * The KV shape uses head_dim = hidden_size / num_kv_heads (or 64 if
+     * The KV shape uses head_dim = hidden_size / num_attention_heads (or 64 if
      * the descriptor is zeroed out by a test adapter). */
     uint32_t max_new = s->config.max_new_tokens ? s->config.max_new_tokens : 128u;
     uint32_t max_toks = n_prompt + max_new;
 
-    uint32_t kv_heads = s->descriptor.num_kv_heads ? s->descriptor.num_kv_heads : 1u;
+    uint32_t attn_heads = s->descriptor.num_attention_heads ? s->descriptor.num_attention_heads : 1u;
+    uint32_t kv_heads = s->descriptor.num_kv_heads ? s->descriptor.num_kv_heads : attn_heads;
     uint32_t hidden = s->descriptor.hidden_size ? s->descriptor.hidden_size : 64u;
-    uint32_t head_dim = hidden / kv_heads;
+    uint32_t head_dim = hidden / attn_heads;
+    if (head_dim == 0) {
+        head_dim = 1u;
+    }
     uint32_t num_layers = s->descriptor.num_layers ? s->descriptor.num_layers : 1u;
 
     /* KV shape: [num_layers, kv_heads, max_tokens, head_dim] */
@@ -214,8 +218,12 @@ hbi_status hbi_runtime_generate(hbi_runtime_session *s, const char *prompt,
         uint32_t logits_val_id = last_task->node->outputs[0];
         hbi_tensor *logits = s->exec_ctx->values[logits_val_id].tensor;
 
-        uint32_t next_token;
-        hbi_sampler_greedy(logits, &next_token);
+        uint32_t next_token = 0;
+        st = hbi_sampler_greedy(logits, &next_token);
+        if (st != HBI_OK) {
+            hbi_decode_state_destroy(dec_state);
+            return st;
+        }
 
         /* e. EOS check. */
         if (s->config.eos_token_id != 0 && next_token == s->config.eos_token_id) {
