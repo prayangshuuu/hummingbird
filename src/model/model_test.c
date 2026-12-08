@@ -719,7 +719,8 @@ static int test_safetensors_zero_copy_mmap(void) {
     opts.format_hint = HBI_MODEL_FORMAT_GGUF;
     session = NULL;
     ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_OK, "load mock");
-    const hbi_tensor_entry *mock_e = hbi_model_manifest_entry(hbi_load_session_manifest(session), 0);
+    const hbi_tensor_entry *mock_e =
+        hbi_model_manifest_entry(hbi_load_session_manifest(session), 0);
     const void *dummy_ptr = NULL;
     ASSERT(hbi_load_session_tensor_data(session, mock_e, &dummy_ptr) == HBI_ERR_UNSUPPORTED,
            "mock format returns HBI_ERR_UNSUPPORTED");
@@ -952,8 +953,7 @@ static int test_hf_config_tiny_llama(void) {
            "architecture == llama");
     ASSERT(strcmp(hbi_model_metadata_get(md, "hf_architecture"), "LlamaForCausalLM") == 0,
            "hf_architecture == LlamaForCausalLM");
-    ASSERT(strcmp(hbi_model_metadata_get(md, "rope_theta"), "10000") == 0,
-           "rope_theta == 10000");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "rope_theta"), "10000") == 0, "rope_theta == 10000");
 
     uint32_t u = 0;
     ASSERT(hbi_model_metadata_get_u32(md, "hidden_size", &u) == HBI_OK && u == 64u,
@@ -964,8 +964,7 @@ static int test_hf_config_tiny_llama(void) {
            "num_attention_heads == 4");
     ASSERT(hbi_model_metadata_get_u32(md, "num_hidden_layers", &u) == HBI_OK && u == 2u,
            "num_hidden_layers == 2");
-    ASSERT(hbi_model_metadata_get_u32(md, "head_dim", &u) == HBI_OK && u == 16u,
-           "head_dim == 16");
+    ASSERT(hbi_model_metadata_get_u32(md, "head_dim", &u) == HBI_OK && u == 16u, "head_dim == 16");
     ASSERT(hbi_model_metadata_get_u32(md, "vocab_size", &u) == HBI_OK && u == 256u,
            "vocab_size == 256");
 
@@ -1069,8 +1068,9 @@ static int test_hf_config_variants(void) {
     hbi_path_remove(gen_path);
     fc = fopen(cfg_path, "wb");
     ASSERT(fc != NULL, "open text_config config.json");
-    fputs("{\"model_type\":\"gemma3\",\"text_config\":{\"hidden_size\":256,\"num_hidden_layers\":4}}",
-          fc);
+    fputs(
+        "{\"model_type\":\"gemma3\",\"text_config\":{\"hidden_size\":256,\"num_hidden_layers\":4}}",
+        fc);
     fclose(fc);
     s = NULL;
     ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &s) == HBI_OK, "load text_config dir");

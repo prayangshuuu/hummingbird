@@ -1,11 +1,11 @@
 /* tokenizer_test.c — comprehensive tests for the Tokenizer Framework (RFC-013). */
-#include "tokenizer/tokenizer_internal.h"
 #include "tokenizer/tokenizer_hf.h"
+#include "tokenizer/tokenizer_internal.h"
 #include "tokenizer/unicode_tables.h"
 
 #include "hbi_test.h"
-#include "json/json.h"
 #include "platform/platform.h"
+#include "json/json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -598,8 +598,7 @@ static void test_vocabulary_300k_scale(void) {
     HBI_CHECK_EQ_INT(hbi_vocabulary_lookup(vocab, "tok_150000"), 150000u);
     HBI_CHECK_EQ_INT(hbi_vocabulary_lookup(vocab, "tok_299999"), 299999u);
     HBI_CHECK_STR_EQ(hbi_vocabulary_text(vocab, 299999u), "tok_299999");
-    printf("  [vocab-300k] inserted %u tokens in %llu ms\n", N,
-           (unsigned long long)elapsed_ms);
+    printf("  [vocab-300k] inserted %u tokens in %llu ms\n", N, (unsigned long long)elapsed_ms);
 
     hbi_vocabulary_destroy(vocab);
 }
@@ -701,12 +700,11 @@ static void test_hf_load_metaspace_and_unsupported(void) {
     hbi_hf_tokenizer_spec *spec = NULL;
     char ebuf[256];
 
-    write_str_file(tmp,
-                   "{\"added_tokens\":[],\"normalizer\":null,"
-                   "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"_\","
-                   "\"prepend_scheme\":\"first\",\"split\":true},"
-                   "\"post_processor\":null,\"decoder\":null,"
-                   "\"model\":{\"type\":\"BPE\",\"vocab\":{\"_\":0,\"a\":1},\"merges\":[]}}");
+    write_str_file(tmp, "{\"added_tokens\":[],\"normalizer\":null,"
+                        "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"_\","
+                        "\"prepend_scheme\":\"first\",\"split\":true},"
+                        "\"post_processor\":null,\"decoder\":null,"
+                        "\"model\":{\"type\":\"BPE\",\"vocab\":{\"_\":0,\"a\":1},\"merges\":[]}}");
     HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_OK);
     HBI_CHECK_EQ_INT(spec->pre_tokenizer.kind, HBI_HF_STEP_METASPACE);
     HBI_CHECK_EQ_INT(spec->pre_tokenizer.prepend_scheme, HBI_HF_PREPEND_FIRST);
@@ -714,35 +712,31 @@ static void test_hf_load_metaspace_and_unsupported(void) {
     HBI_CHECK(spec->pre_tokenizer.split_flag);
     hbi_hf_tokenizer_spec_destroy(spec);
 
-    write_str_file(tmp,
-                   "{\"added_tokens\":[],\"normalizer\":null,"
-                   "\"pre_tokenizer\":{\"type\":\"Punctuation\"},"
-                   "\"post_processor\":null,\"decoder\":null,"
-                   "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}");
+    write_str_file(tmp, "{\"added_tokens\":[],\"normalizer\":null,"
+                        "\"pre_tokenizer\":{\"type\":\"Punctuation\"},"
+                        "\"post_processor\":null,\"decoder\":null,"
+                        "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}");
     HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_ERR_UNSUPPORTED);
     hbi_error_format(ebuf, sizeof(ebuf));
     HBI_CHECK(strstr(ebuf, "Punctuation") != NULL);
 
-    write_str_file(tmp,
-                   "{\"added_tokens\":[],\"normalizer\":{\"type\":\"Lowercase\"},"
-                   "\"pre_tokenizer\":null,\"post_processor\":null,\"decoder\":null,"
-                   "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}");
+    write_str_file(tmp, "{\"added_tokens\":[],\"normalizer\":{\"type\":\"Lowercase\"},"
+                        "\"pre_tokenizer\":null,\"post_processor\":null,\"decoder\":null,"
+                        "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}");
     HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_ERR_UNSUPPORTED);
     hbi_error_format(ebuf, sizeof(ebuf));
     HBI_CHECK(strstr(ebuf, "Lowercase") != NULL);
 
-    write_str_file(tmp,
-                   "{\"added_tokens\":[],\"normalizer\":null,\"pre_tokenizer\":null,"
-                   "\"post_processor\":null,\"decoder\":{\"type\":\"WordPiece\"},"
-                   "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}");
+    write_str_file(tmp, "{\"added_tokens\":[],\"normalizer\":null,\"pre_tokenizer\":null,"
+                        "\"post_processor\":null,\"decoder\":{\"type\":\"WordPiece\"},"
+                        "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}");
     HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_ERR_UNSUPPORTED);
     hbi_error_format(ebuf, sizeof(ebuf));
     HBI_CHECK(strstr(ebuf, "WordPiece") != NULL);
 
-    write_str_file(tmp,
-                   "{\"added_tokens\":[],\"normalizer\":null,\"pre_tokenizer\":null,"
-                   "\"post_processor\":null,\"decoder\":null,"
-                   "\"model\":{\"type\":\"Unigram\",\"vocab\":{}}}");
+    write_str_file(tmp, "{\"added_tokens\":[],\"normalizer\":null,\"pre_tokenizer\":null,"
+                        "\"post_processor\":null,\"decoder\":null,"
+                        "\"model\":{\"type\":\"Unigram\",\"vocab\":{}}}");
     HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tmp, alloc, &spec), HBI_ERR_UNSUPPORTED);
     hbi_error_format(ebuf, sizeof(ebuf));
     HBI_CHECK(strstr(ebuf, "Unigram") != NULL);
@@ -1100,16 +1094,16 @@ static void test_added_token_splitting_and_flags(void) {
 
     /* 1. Longest match (<|im_start|> over <|im|>) + lstrip/rstrip trims surrounding spaces. */
     const char *s1 = "hi   <|im_start|>   go";
-    HBI_CHECK_EQ_INT(
-        hbi_hf_encode_with_options(spec, s1, strlen(s1), NULL, false, true, seq), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_hf_encode_with_options(spec, s1, strlen(s1), NULL, false, true, seq),
+                     HBI_OK);
     /* Expect: 'h','i', 257 (<|im_start|>), 'g','o' (spaces stripped around 257). */
     HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), 5);
     HBI_CHECK_EQ_INT(hbi_token_sequence_get(seq, 2), 257u);
 
     /* 2. parse_special = false treats <|im_start|> as plain text (no 257 token). */
     hbi_token_sequence_clear(seq);
-    HBI_CHECK_EQ_INT(
-        hbi_hf_encode_with_options(spec, s1, strlen(s1), NULL, false, false, seq), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_hf_encode_with_options(spec, s1, strlen(s1), NULL, false, false, seq),
+                     HBI_OK);
     HBI_CHECK(hbi_token_sequence_count(seq) > 5u);
     for (uint32_t i = 0; i < hbi_token_sequence_count(seq); i++) {
         HBI_CHECK(hbi_token_sequence_get(seq, i) != 257u);
@@ -1118,16 +1112,16 @@ static void test_added_token_splitting_and_flags(void) {
     /* 3. single_word=true matches " kw!" -> 258, but rejects "mykw" -> separate bytes. */
     hbi_token_sequence_clear(seq);
     const char *s2 = "a kw!";
-    HBI_CHECK_EQ_INT(
-        hbi_hf_encode_with_options(spec, s2, strlen(s2), NULL, false, true, seq), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_hf_encode_with_options(spec, s2, strlen(s2), NULL, false, true, seq),
+                     HBI_OK);
     /* 'a',' ', 258 (kw), '!' */
     HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), 4);
     HBI_CHECK_EQ_INT(hbi_token_sequence_get(seq, 2), 258u);
 
     hbi_token_sequence_clear(seq);
     const char *s3 = "mykw";
-    HBI_CHECK_EQ_INT(
-        hbi_hf_encode_with_options(spec, s3, strlen(s3), NULL, false, true, seq), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_hf_encode_with_options(spec, s3, strlen(s3), NULL, false, true, seq),
+                     HBI_OK);
     HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), 4);
     for (uint32_t i = 0; i < 4; i++) {
         HBI_CHECK(hbi_token_sequence_get(seq, i) != 258u);
@@ -1216,7 +1210,8 @@ static void test_spm_expected_cases_and_roundtrip(void) {
         HBI_CHECK(strncmp(dec, "<s>", 3) == 0);
     }
 
-    /* Check leading-space strip on synthetic token slice [id("▁hello"), id("▁world")] without BOS. */
+    /* Check leading-space strip on synthetic token slice [id("▁hello"), id("▁world")] without BOS.
+     */
     hbi_token_id no_bos[2] = {hbi_vocabulary_lookup(spec->vocab, "\xE2\x96\x81hello"),
                               hbi_vocabulary_lookup(spec->vocab, "\xE2\x96\x81world")};
     HBI_CHECK(no_bos[0] != HBI_TOKEN_INVALID_ID && no_bos[1] != HBI_TOKEN_INVALID_ID);
@@ -1263,8 +1258,8 @@ static void run_synthetic_spm_case(hbi_allocator *alloc, const char *path,
 
     hbi_token_sequence *seq = NULL;
     HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq, alloc), HBI_OK);
-    HBI_CHECK_EQ_INT(
-        hbi_hf_encode_with_options(spec, input, strlen(input), NULL, false, true, seq), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_hf_encode_with_options(spec, input, strlen(input), NULL, false, true, seq),
+                     HBI_OK);
     HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), (int)exp_count);
     for (size_t i = 0; i < exp_count; i++) {
         HBI_CHECK_EQ_INT((int)hbi_token_sequence_get(seq, (uint32_t)i), (int)exp_ids[i]);
@@ -1337,14 +1332,14 @@ static void test_streaming_decode_and_encode_options(void) {
         memcpy(full + full_len, chunk, chunk_len);
         full_len += chunk_len;
     }
-    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_flush(spm_mgr, st, chunk, sizeof(chunk),
-                                                          &chunk_len),
-                     HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_manager_decode_flush(spm_mgr, st, chunk, sizeof(chunk), &chunk_len), HBI_OK);
     HBI_CHECK_EQ_INT((int)chunk_len, 0);
     full[full_len] = '\0';
     HBI_CHECK_STR_EQ(full, "hello world\xF0\x9F\x98\x80");
 
-    /* Incomplete trailing UTF-8 sequence flushes U+FFFD, mid-stream broken byte recovers cleanly. */
+    /* Incomplete trailing UTF-8 sequence flushes U+FFFD, mid-stream broken byte recovers cleanly.
+     */
     hbi_decode_state_reset(st);
     HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_incremental(spm_mgr, st, fb_f0, chunk,
                                                               sizeof(chunk), &chunk_len),
@@ -1354,9 +1349,8 @@ static void test_streaming_decode_and_encode_options(void) {
                                                               sizeof(chunk), &chunk_len),
                      HBI_OK);
     HBI_CHECK_EQ_INT((int)chunk_len, 0);
-    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_flush(spm_mgr, st, chunk, sizeof(chunk),
-                                                          &chunk_len),
-                     HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_manager_decode_flush(spm_mgr, st, chunk, sizeof(chunk), &chunk_len), HBI_OK);
     HBI_CHECK_STR_EQ(chunk, "\xEF\xBF\xBD");
 
     hbi_token_id lit_a = hbi_vocabulary_lookup(spm_spec->vocab, "a");
@@ -1369,21 +1363,21 @@ static void test_streaming_decode_and_encode_options(void) {
     HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_incremental(spm_mgr, st, lit_a, chunk,
                                                               sizeof(chunk), &chunk_len),
                      HBI_OK);
-    HBI_CHECK_STR_EQ(chunk, "\xEF\xBF\xBD" "a");
+    HBI_CHECK_STR_EQ(chunk, "\xEF\xBF\xBD"
+                            "a");
 
     /* Encode options on tok_spm: add_special_tokens=false suppresses <s>. */
     hbi_token_sequence *seq = NULL;
     HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq, alloc), HBI_OK);
-    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_encode_with_options(spm_mgr, "hello", 5u, false, true,
-                                                               seq),
-                     HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_manager_encode_with_options(spm_mgr, "hello", 5u, false, true, seq), HBI_OK);
     HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), 1);
     HBI_CHECK_EQ_INT((int)hbi_token_sequence_get(seq, 0u), (int)t_hello);
 
     /* 2. ByteLevel streaming decode & parse_special option on tok_bytelevel. */
     hbi_hf_tokenizer_spec *bl_spec = NULL;
-    HBI_CHECK_EQ_INT(
-        hbi_tokenizer_hf_load("tests/fixtures/tok_bytelevel", alloc, &bl_spec), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load("tests/fixtures/tok_bytelevel", alloc, &bl_spec),
+                     HBI_OK);
     hbi_tokenizer_manager *bl_mgr = NULL;
     HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(bl_spec, alloc, &bl_mgr), HBI_OK);
 
@@ -1393,17 +1387,16 @@ static void test_streaming_decode_and_encode_options(void) {
     hbi_decode_state_reset(st);
     full_len = 0u;
     for (uint32_t i = 0; i < hbi_token_sequence_count(seq); i++) {
-        HBI_CHECK_EQ_INT(
-            hbi_tokenizer_manager_decode_incremental(bl_mgr, st, hbi_token_sequence_get(seq, i),
-                                                     chunk, sizeof(chunk), &chunk_len),
-            HBI_OK);
+        HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_incremental(bl_mgr, st,
+                                                                  hbi_token_sequence_get(seq, i),
+                                                                  chunk, sizeof(chunk), &chunk_len),
+                         HBI_OK);
         HBI_CHECK(hbi_utf8_validate((const uint8_t *)chunk, chunk_len));
         memcpy(full + full_len, chunk, chunk_len);
         full_len += chunk_len;
     }
-    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_flush(bl_mgr, st, chunk, sizeof(chunk),
-                                                          &chunk_len),
-                     HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_manager_decode_flush(bl_mgr, st, chunk, sizeof(chunk), &chunk_len), HBI_OK);
     HBI_CHECK_EQ_INT((int)chunk_len, 0);
     full[full_len] = '\0';
     HBI_CHECK_STR_EQ(full, sample);

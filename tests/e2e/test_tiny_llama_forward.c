@@ -5,8 +5,8 @@
  */
 #include "adapter/adapter.h"
 #include "adapter/adapter_llama.h"
-#include "json/json.h"
 #include "model/model.h"
+#include "json/json.h"
 
 #include <math.h>
 #include <stdio.h>

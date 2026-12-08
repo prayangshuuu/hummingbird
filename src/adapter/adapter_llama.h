@@ -41,8 +41,7 @@ typedef struct hbi_llama_feature_flags {
     bool tied_embeddings;
 } hbi_llama_feature_flags;
 
-hbi_status hbi_adapter_llama_get_flags(const hbi_model_context *fctx,
-                                       hbi_llama_feature_flags *out);
+hbi_status hbi_adapter_llama_get_flags(const hbi_model_context *fctx, hbi_llama_feature_flags *out);
 
 #ifdef __cplusplus
 }

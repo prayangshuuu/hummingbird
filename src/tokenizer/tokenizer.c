@@ -288,9 +288,8 @@ static const char *vocab_intern_string(hbi_vocabulary *v, const char *text, size
     hbi_vocab_string_chunk *c = v->str_head;
     if (!c || need > c->cap - c->used) {
         size_t chunk_cap = need > VOCAB_CHUNK_BYTES ? need : VOCAB_CHUNK_BYTES;
-        c = (hbi_vocab_string_chunk *)hbi_alloc(v->allocator,
-                                                sizeof(hbi_vocab_string_chunk) + chunk_cap, 0,
-                                                HBI_MEM_GENERAL);
+        c = (hbi_vocab_string_chunk *)hbi_alloc(
+            v->allocator, sizeof(hbi_vocab_string_chunk) + chunk_cap, 0, HBI_MEM_GENERAL);
         if (!c) {
             return NULL;
         }
@@ -326,8 +325,7 @@ hbi_status hbi_vocabulary_create(hbi_vocabulary **out, hbi_allocator *allocator,
 
     v->entries = (hbi_vocab_entry *)hbi_alloc(allocator, entry_cap * sizeof(hbi_vocab_entry), 0,
                                               HBI_MEM_GENERAL);
-    v->text_slots =
-        (size_t *)hbi_alloc(allocator, hash_cap * sizeof(size_t), 0, HBI_MEM_GENERAL);
+    v->text_slots = (size_t *)hbi_alloc(allocator, hash_cap * sizeof(size_t), 0, HBI_MEM_GENERAL);
     v->id_slots = (size_t *)hbi_alloc(allocator, hash_cap * sizeof(size_t), 0, HBI_MEM_GENERAL);
     if (!v->entries || !v->text_slots || !v->id_slots) {
         hbi_vocabulary_destroy(v);
@@ -419,8 +417,8 @@ static void insert_id_slot(size_t *slots, size_t cap, hbi_token_id id, size_t ei
 }
 
 static hbi_status vocab_rehash(hbi_vocabulary *vocab, size_t new_cap) {
-    size_t *new_text = (size_t *)hbi_alloc(vocab->allocator, new_cap * sizeof(size_t), 0,
-                                           HBI_MEM_GENERAL);
+    size_t *new_text =
+        (size_t *)hbi_alloc(vocab->allocator, new_cap * sizeof(size_t), 0, HBI_MEM_GENERAL);
     size_t *new_id =
         (size_t *)hbi_alloc(vocab->allocator, new_cap * sizeof(size_t), 0, HBI_MEM_GENERAL);
     if (!new_text || !new_id) {
@@ -472,9 +470,9 @@ hbi_status hbi_vocabulary_add(hbi_vocabulary *vocab, const char *text, hbi_token
 
     if ((size_t)vocab->count == vocab->entry_capacity) {
         size_t new_ecap = vocab->entry_capacity * 2u;
-        hbi_vocab_entry *new_entries = (hbi_vocab_entry *)hbi_realloc(
-            vocab->allocator, vocab->entries, new_ecap * sizeof(hbi_vocab_entry), 0,
-            HBI_MEM_GENERAL);
+        hbi_vocab_entry *new_entries =
+            (hbi_vocab_entry *)hbi_realloc(vocab->allocator, vocab->entries,
+                                           new_ecap * sizeof(hbi_vocab_entry), 0, HBI_MEM_GENERAL);
         if (!new_entries) {
             return HBI_ERR_SET(HBI_ERR_OOM, 0, "vocabulary entries grow failed");
         }
@@ -801,9 +799,9 @@ hbi_status hbi_tokenizer_manager_decode(const hbi_tokenizer_manager *manager,
 
 hbi_status hbi_tokenizer_manager_decode_with_options(const hbi_tokenizer_manager *manager,
                                                      const hbi_token_id *tokens,
-                                                     uint32_t token_count,
-                                                     bool skip_special_tokens, char *out_text,
-                                                     size_t out_capacity, size_t *out_len) {
+                                                     uint32_t token_count, bool skip_special_tokens,
+                                                     char *out_text, size_t out_capacity,
+                                                     size_t *out_len) {
     if (!manager || (!tokens && token_count > 0u) || !out_text || !out_len) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "NULL argument");
     }
@@ -813,9 +811,9 @@ hbi_status hbi_tokenizer_manager_decode_with_options(const hbi_tokenizer_manager
     uint64_t t0 = hbi_time_monotonic_ns();
     hbi_status st;
     if (manager->tokenizer->name && strcmp(manager->tokenizer->name, "hf_bpe") == 0) {
-        st = hbi_hf_vtable_decode_with_options(manager->tokenizer, tokens, token_count,
-                                               skip_special_tokens, out_text, out_capacity,
-                                               out_len);
+        st =
+            hbi_hf_vtable_decode_with_options(manager->tokenizer, tokens, token_count,
+                                              skip_special_tokens, out_text, out_capacity, out_len);
     } else {
         HB_UNUSED(skip_special_tokens);
         st = manager->tokenizer->decode(manager->tokenizer, manager->vocabulary, tokens,

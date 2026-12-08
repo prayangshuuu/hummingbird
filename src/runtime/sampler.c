@@ -196,10 +196,10 @@ hbi_status hbi_sampler_create(const hbi_sampler_config *cfg, uint32_t vocab_size
         (float *)hbi_alloc(allocator, (size_t)vocab_size * sizeof(float), 64, HBI_MEM_SCRATCH);
     s->cand_vals =
         (float *)hbi_alloc(allocator, (size_t)vocab_size * sizeof(float), 64, HBI_MEM_SCRATCH);
-    s->cand_ids =
-        (uint32_t *)hbi_alloc(allocator, (size_t)vocab_size * sizeof(uint32_t), 64, HBI_MEM_SCRATCH);
-    s->token_counts =
-        (uint32_t *)hbi_alloc(allocator, (size_t)vocab_size * sizeof(uint32_t), 64, HBI_MEM_GENERAL);
+    s->cand_ids = (uint32_t *)hbi_alloc(allocator, (size_t)vocab_size * sizeof(uint32_t), 64,
+                                        HBI_MEM_SCRATCH);
+    s->token_counts = (uint32_t *)hbi_alloc(allocator, (size_t)vocab_size * sizeof(uint32_t), 64,
+                                            HBI_MEM_GENERAL);
     if (!s->work_logits || !s->cand_vals || !s->cand_ids || !s->token_counts) {
         hbi_sampler_destroy(s);
         return HBI_ERR_SET(HBI_ERR_OOM, 0, "sampler_create: scratch alloc");

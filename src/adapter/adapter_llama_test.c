@@ -122,13 +122,13 @@ static void test_llama_forward_reference(void) {
 
         w_layers[i * 9 + 0] = allocate_weight(alloc, H);
         snprintf(name, sizeof(name), "model.layers.%u.input_layernorm.weight", i);
-        HBI_CHECK_EQ_INT(
-            hbi_adapter_llama_bind_weight_raw(ctx, name, w_layers[i * 9 + 0], &s_norm), HBI_OK);
+        HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(ctx, name, w_layers[i * 9 + 0], &s_norm),
+                         HBI_OK);
 
         w_layers[i * 9 + 1] = allocate_weight(alloc, H);
         snprintf(name, sizeof(name), "model.layers.%u.post_attention_layernorm.weight", i);
-        HBI_CHECK_EQ_INT(
-            hbi_adapter_llama_bind_weight_raw(ctx, name, w_layers[i * 9 + 1], &s_norm), HBI_OK);
+        HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(ctx, name, w_layers[i * 9 + 1], &s_norm),
+                         HBI_OK);
 
         w_layers[i * 9 + 2] = allocate_weight(alloc, H * H);
         snprintf(name, sizeof(name), "model.layers.%u.self_attn.q_proj.weight", i);
@@ -152,18 +152,18 @@ static void test_llama_forward_reference(void) {
 
         w_layers[i * 9 + 6] = allocate_weight(alloc, IS * H);
         snprintf(name, sizeof(name), "model.layers.%u.mlp.gate_proj.weight", i);
-        HBI_CHECK_EQ_INT(
-            hbi_adapter_llama_bind_weight_raw(ctx, name, w_layers[i * 9 + 6], &s_gate), HBI_OK);
+        HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(ctx, name, w_layers[i * 9 + 6], &s_gate),
+                         HBI_OK);
 
         w_layers[i * 9 + 7] = allocate_weight(alloc, IS * H);
         snprintf(name, sizeof(name), "model.layers.%u.mlp.up_proj.weight", i);
-        HBI_CHECK_EQ_INT(
-            hbi_adapter_llama_bind_weight_raw(ctx, name, w_layers[i * 9 + 7], &s_gate), HBI_OK);
+        HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(ctx, name, w_layers[i * 9 + 7], &s_gate),
+                         HBI_OK);
 
         w_layers[i * 9 + 8] = allocate_weight(alloc, H * IS);
         snprintf(name, sizeof(name), "model.layers.%u.mlp.down_proj.weight", i);
-        HBI_CHECK_EQ_INT(
-            hbi_adapter_llama_bind_weight_raw(ctx, name, w_layers[i * 9 + 8], &s_down), HBI_OK);
+        HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(ctx, name, w_layers[i * 9 + 8], &s_down),
+                         HBI_OK);
     }
 
     uint32_t tokens[] = {0, 1, 2};
@@ -189,8 +189,7 @@ static void test_llama_forward_reference(void) {
 }
 
 static void init_and_bind_dir(const char *path, hbi_load_session **out_session,
-                              const hbi_model_adapter **out_adapter,
-                              hbi_model_context **out_ctx) {
+                              const hbi_model_adapter **out_adapter, hbi_model_context **out_ctx) {
     hbi_format_handler_registry_clear();
     HBI_CHECK_EQ_INT(hbi_format_safetensors_register(), HBI_OK);
     hbi_adapter_registry_clear();
@@ -299,16 +298,15 @@ static void write_synthetic_safetensors(const char *path, const char *arch, cons
     size_t pos = 0;
     size_t off = 0;
 
-    pos += (size_t)snprintf(
-        json + pos, sizeof(json) - pos,
-        "{\"__metadata__\":{\"architecture\":\"%s\",\"hidden_size\":\"4\","
-        "\"intermediate_size\":\"8\",\"num_attention_heads\":\"2\","
-        "\"num_key_value_heads\":\"2\",\"num_hidden_layers\":\"1\","
-        "\"vocab_size\":\"6\",\"max_position_embeddings\":\"16\","
-        "\"tie_word_embeddings\":\"%s\"%s%s%s}",
-        arch, include_lm_head ? "false" : "true",
-        attn_bias_meta ? ",\"attention_bias\":\"" : "", attn_bias_meta ? attn_bias_meta : "",
-        attn_bias_meta ? "\"" : "");
+    pos += (size_t)snprintf(json + pos, sizeof(json) - pos,
+                            "{\"__metadata__\":{\"architecture\":\"%s\",\"hidden_size\":\"4\","
+                            "\"intermediate_size\":\"8\",\"num_attention_heads\":\"2\","
+                            "\"num_key_value_heads\":\"2\",\"num_hidden_layers\":\"1\","
+                            "\"vocab_size\":\"6\",\"max_position_embeddings\":\"16\","
+                            "\"tie_word_embeddings\":\"%s\"%s%s%s}",
+                            arch, include_lm_head ? "false" : "true",
+                            attn_bias_meta ? ",\"attention_bias\":\"" : "",
+                            attn_bias_meta ? attn_bias_meta : "", attn_bias_meta ? "\"" : "");
 
     struct {
         const char *name;
@@ -343,10 +341,10 @@ static void write_synthetic_safetensors(const char *path, const char *arch, cons
         }
         size_t start = (off + 7u) & ~7u;
         size_t end = start + specs[i].nbytes;
-        pos += (size_t)snprintf(
-            json + pos, sizeof(json) - pos,
-            ",\"%s\":{\"dtype\":\"%s\",\"shape\":%s,\"data_offsets\":[%zu,%zu]}", specs[i].name,
-            specs[i].dtype, specs[i].shape, start, end);
+        pos +=
+            (size_t)snprintf(json + pos, sizeof(json) - pos,
+                             ",\"%s\":{\"dtype\":\"%s\",\"shape\":%s,\"data_offsets\":[%zu,%zu]}",
+                             specs[i].name, specs[i].dtype, specs[i].shape, start, end);
         off = end;
     }
     pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "}");
@@ -374,8 +372,8 @@ static void write_synthetic_safetensors(const char *path, const char *arch, cons
 }
 
 static void setup_ctx_from_file(const char *path, hbi_load_session **out_session,
-                                const hbi_model_adapter **out_adapter,
-                                hbi_model_context **out_ctx, hbi_model_descriptor *out_desc) {
+                                const hbi_model_adapter **out_adapter, hbi_model_context **out_ctx,
+                                hbi_model_descriptor *out_desc) {
     hbi_format_handler_registry_clear();
     HBI_CHECK_EQ_INT(hbi_format_safetensors_register(), HBI_OK);
     hbi_adapter_registry_clear();
@@ -550,8 +548,8 @@ static void test_per_layer_kv_isolation_and_bounds(void) {
 
     /* Compute expected layer-0 V[pos=0] independently from input_norm(embed[tok0]) @ v_proj.
      * Since V has no RoPE, this proves layer 1's write did not overwrite layer 0's KV cache. */
-    const float *emb =
-        (const float *)hbi_tensor_cdata(hbi_adapter_llama_get_weight(ctx, "model.embed_tokens.weight"));
+    const float *emb = (const float *)hbi_tensor_cdata(
+        hbi_adapter_llama_get_weight(ctx, "model.embed_tokens.weight"));
     const float *in_norm0 = (const float *)hbi_tensor_cdata(
         hbi_adapter_llama_get_weight(ctx, "model.layers.0.input_layernorm.weight"));
     const float *v_proj0 = (const float *)hbi_tensor_cdata(

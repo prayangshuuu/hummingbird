@@ -1,8 +1,8 @@
 /* tokenizer_hf.c — HuggingFace tokenizer.json & tokenizer_config.json loader (PROMT 15). */
 #include "tokenizer/tokenizer_hf.h"
 
-#include "json/json.h"
 #include "platform/platform.h"
+#include "json/json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -188,8 +188,8 @@ static hbi_status parse_pipeline_step(hbi_allocator *a, const hbi_json_value *no
         }
         size_t n = hbi_json_array_count(arr);
         if (n > 0) {
-            out->children = (hbi_hf_pipeline_step *)hbi_alloc(
-                a, n * sizeof(hbi_hf_pipeline_step), 8, HBI_MEM_GENERAL);
+            out->children = (hbi_hf_pipeline_step *)hbi_alloc(a, n * sizeof(hbi_hf_pipeline_step),
+                                                              8, HBI_MEM_GENERAL);
             if (!out->children) {
                 return HBI_ERR_SET(HBI_ERR_OOM, 0, "tokenizer_hf: Sequence alloc failed");
             }
@@ -324,8 +324,7 @@ static hbi_status parse_pipeline_step(hbi_allocator *a, const hbi_json_value *no
 
 /* ── Post-processor parser ───────────────────────────────────────────────── */
 
-static hbi_status parse_template_processing(hbi_hf_tokenizer_spec *spec,
-                                            const hbi_json_value *tp) {
+static hbi_status parse_template_processing(hbi_hf_tokenizer_spec *spec, const hbi_json_value *tp) {
     const hbi_json_value *single = hbi_json_object_get(tp, "single");
     const hbi_json_value *specials = hbi_json_object_get(tp, "special_tokens");
     if (!hbi_json_is_array(single)) {
@@ -529,8 +528,8 @@ static hbi_status parse_merges(hbi_hf_tokenizer_spec *spec, const hbi_json_value
             b_len = strlen(b_str);
         } else {
             hbi_free(spec->allocator, concat_buf);
-            return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "tokenizer_hf: invalid merge format at rank %zu",
-                                rank);
+            return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
+                                "tokenizer_hf: invalid merge format at rank %zu", rank);
         }
 
         if (a_len + b_len + 1u > concat_cap) {
@@ -774,8 +773,8 @@ hbi_status hbi_tokenizer_hf_load(const char *path_or_dir, hbi_allocator *allocat
                 hbi_json_as_int(hbi_json_object_get(at, "id"), &tid) != HBI_OK || tid < 0) {
                 hbi_json_free(root, allocator);
                 hbi_hf_tokenizer_spec_destroy(spec);
-                return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
-                                    "tokenizer_hf: invalid added_tokens[%zu]", i);
+                return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "tokenizer_hf: invalid added_tokens[%zu]",
+                                    i);
             }
             hbi_hf_added_token *dst = &spec->added_tokens[i];
             dst->id = (uint32_t)tid;

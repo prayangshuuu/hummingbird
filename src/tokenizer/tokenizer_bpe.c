@@ -16,47 +16,40 @@
 /* ── GPT-2 bytes_to_unicode static tables ────────────────────────────────── */
 
 static const uint16_t k_byte_to_cp[256] = {
-    256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271,
-    272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287,
-    288,  33,  34,  35,  36,  37,  38,  39,  40,  41,  42,  43,  44,  45,  46,  47,
-     48,  49,  50,  51,  52,  53,  54,  55,  56,  57,  58,  59,  60,  61,  62,  63,
-     64,  65,  66,  67,  68,  69,  70,  71,  72,  73,  74,  75,  76,  77,  78,  79,
-     80,  81,  82,  83,  84,  85,  86,  87,  88,  89,  90,  91,  92,  93,  94,  95,
-     96,  97,  98,  99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
-    112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 289,
-    290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305,
-    306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319, 320, 321,
-    322, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 323, 174, 175,
-    176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
-    192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
-    208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
-    224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
-    240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255
-};
+    256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 272, 273, 274,
+    275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288, 33,  34,  35,  36,  37,
+    38,  39,  40,  41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51,  52,  53,  54,  55,  56,
+    57,  58,  59,  60,  61,  62,  63,  64,  65,  66,  67,  68,  69,  70,  71,  72,  73,  74,  75,
+    76,  77,  78,  79,  80,  81,  82,  83,  84,  85,  86,  87,  88,  89,  90,  91,  92,  93,  94,
+    95,  96,  97,  98,  99,  100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
+    114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 289, 290, 291, 292, 293, 294,
+    295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313,
+    314, 315, 316, 317, 318, 319, 320, 321, 322, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170,
+    171, 172, 323, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189,
+    190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208,
+    209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227,
+    228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246,
+    247, 248, 249, 250, 251, 252, 253, 254, 255};
 
 static const int16_t k_cp_to_byte[324] = {
-     -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
-     -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
-     -1,  33,  34,  35,  36,  37,  38,  39,  40,  41,  42,  43,  44,  45,  46,  47,
-     48,  49,  50,  51,  52,  53,  54,  55,  56,  57,  58,  59,  60,  61,  62,  63,
-     64,  65,  66,  67,  68,  69,  70,  71,  72,  73,  74,  75,  76,  77,  78,  79,
-     80,  81,  82,  83,  84,  85,  86,  87,  88,  89,  90,  91,  92,  93,  94,  95,
-     96,  97,  98,  99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
-    112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126,  -1,
-     -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
-     -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
-     -1, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172,  -1, 174, 175,
-    176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
-    192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
-    208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
-    224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
-    240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
-      0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,  15,
-     16,  17,  18,  19,  20,  21,  22,  23,  24,  25,  26,  27,  28,  29,  30,  31,
-     32, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-    142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157,
-    158, 159, 160, 173
-};
+    -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
+    -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  33,  34,  35,
+    36,  37,  38,  39,  40,  41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51,  52,  53,
+    54,  55,  56,  57,  58,  59,  60,  61,  62,  63,  64,  65,  66,  67,  68,  69,  70,  71,
+    72,  73,  74,  75,  76,  77,  78,  79,  80,  81,  82,  83,  84,  85,  86,  87,  88,  89,
+    90,  91,  92,  93,  94,  95,  96,  97,  98,  99,  100, 101, 102, 103, 104, 105, 106, 107,
+    108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125,
+    126, -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,
+    -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  161,
+    162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, -1,  174, 175, 176, 177, 178, 179,
+    180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197,
+    198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215,
+    216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231, 232, 233,
+    234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251,
+    252, 253, 254, 255, 0,   1,   2,   3,   4,   5,   6,   7,   8,   9,   10,  11,  12,  13,
+    14,  15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25,  26,  27,  28,  29,  30,  31,
+    32,  127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+    144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 173};
 
 static size_t encode_byte_symbol(uint8_t b, char out[4]) {
     uint16_t cp = k_byte_to_cp[b];
@@ -216,8 +209,8 @@ static hbi_status push_pair_if_valid(const hbi_hf_tokenizer_spec *spec, const sy
     }
     if (*heap_len == *heap_cap) {
         size_t ncap = (*heap_cap) * 2u;
-        merge_cand *nh = (merge_cand *)hbi_realloc(
-            spec->allocator, *heap, ncap * sizeof(merge_cand), 8, HBI_MEM_SCRATCH);
+        merge_cand *nh = (merge_cand *)hbi_realloc(spec->allocator, *heap,
+                                                   ncap * sizeof(merge_cand), 8, HBI_MEM_SCRATCH);
         if (!nh) {
             return HBI_ERR_SET(HBI_ERR_OOM, 0, "bpe: heap grow OOM");
         }
@@ -936,8 +929,9 @@ static hbi_status hf_bpe_encode(const hbi_tokenizer *self, const hbi_vocabulary 
     hbi_hf_bpe_cache *cache = NULL;
     const hbi_hf_tokenizer_spec *spec = extract_spec(self, &cache);
     if (!spec) {
-        return HBI_ERR_SET(HBI_ERR_STATE, 0,
-                           "hf_bpe encode: missing spec (create via hbi_tokenizer_hf_manager_create)");
+        return HBI_ERR_SET(
+            HBI_ERR_STATE, 0,
+            "hf_bpe encode: missing spec (create via hbi_tokenizer_hf_manager_create)");
     }
     /* Full HF pipeline: added/special-token trie splitting -> pre-tokenizer -> BPE chunks. */
     return hbi_hf_encode_with_options(spec, text, text_len, cache, true, true, out_seq);
@@ -949,8 +943,9 @@ static hbi_status hf_bpe_decode(const hbi_tokenizer *self, const hbi_vocabulary 
     HB_UNUSED(vocab);
     const hbi_hf_tokenizer_spec *spec = extract_spec(self, NULL);
     if (!spec) {
-        return HBI_ERR_SET(HBI_ERR_STATE, 0,
-                           "hf_bpe decode: missing spec (create via hbi_tokenizer_hf_manager_create)");
+        return HBI_ERR_SET(
+            HBI_ERR_STATE, 0,
+            "hf_bpe decode: missing spec (create via hbi_tokenizer_hf_manager_create)");
     }
     return hbi_bpe_decode(spec, tokens, token_count, false, out_text, out_capacity, out_len);
 }
@@ -1028,8 +1023,7 @@ static hbi_status hf_bpe_decode_incremental(const hbi_tokenizer *self, const hbi
 
     const hbi_hf_tokenizer_spec *spec = extract_spec(self, NULL);
     if (!spec) {
-        return HBI_ERR_SET(HBI_ERR_STATE, 0,
-                           "hf_bpe decode_incremental: missing spec");
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "hf_bpe decode_incremental: missing spec");
     }
 
     size_t out_pos = 0u;
@@ -1216,10 +1210,9 @@ hbi_status hbi_hf_vtable_encode_with_options(const hbi_tokenizer *self, const ch
                                       parse_special, out_seq);
 }
 
-hbi_status hbi_hf_vtable_decode_with_options(const hbi_tokenizer *self,
-                                             const hbi_token_id *tokens, uint32_t token_count,
-                                             bool skip_special_tokens, char *out_text,
-                                             size_t out_capacity, size_t *out_len) {
+hbi_status hbi_hf_vtable_decode_with_options(const hbi_tokenizer *self, const hbi_token_id *tokens,
+                                             uint32_t token_count, bool skip_special_tokens,
+                                             char *out_text, size_t out_capacity, size_t *out_len) {
     if (!self || (!tokens && token_count > 0u) || !out_text || !out_len || out_capacity == 0u) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hf_vtable_decode_with_options: invalid arg");
     }
@@ -1278,8 +1271,8 @@ static void destroy_mgr_binding(void *p) {
 }
 
 hbi_status hbi_tokenizer_hf_manager_create(const hbi_hf_tokenizer_spec *spec,
-                                         hbi_allocator *allocator,
-                                         hbi_tokenizer_manager **out_mgr) {
+                                           hbi_allocator *allocator,
+                                           hbi_tokenizer_manager **out_mgr) {
     if (!spec || !allocator || !out_mgr) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hf_manager_create: NULL arg");
     }

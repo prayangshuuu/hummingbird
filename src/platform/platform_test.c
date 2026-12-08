@@ -311,8 +311,7 @@ static void test_file_map_advise_modes(void) {
     }
     HBI_CHECK_EQ_INT(hbi_file_map_advise(m, 9000u, 10u, HBI_MAP_ADVICE_NORMAL),
                      HBI_ERR_INVALID_ARG);
-    HBI_CHECK_EQ_INT(hbi_file_map_advise(NULL, 0u, 0u, HBI_MAP_ADVICE_NORMAL),
-                     HBI_ERR_INVALID_ARG);
+    HBI_CHECK_EQ_INT(hbi_file_map_advise(NULL, 0u, 0u, HBI_MAP_ADVICE_NORMAL), HBI_ERR_INVALID_ARG);
 
     hbi_file_map_close(m);
     HBI_CHECK_EQ_INT(hbi_path_remove(path), HBI_OK);

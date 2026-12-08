@@ -271,9 +271,9 @@ hbi_status hbi_tokenizer_manager_decode(const hbi_tokenizer_manager *manager,
 /* Full decode with explicit skip_special_tokens control. */
 hbi_status hbi_tokenizer_manager_decode_with_options(const hbi_tokenizer_manager *manager,
                                                      const hbi_token_id *tokens,
-                                                     uint32_t token_count,
-                                                     bool skip_special_tokens, char *out_text,
-                                                     size_t out_capacity, size_t *out_len);
+                                                     uint32_t token_count, bool skip_special_tokens,
+                                                     char *out_text, size_t out_capacity,
+                                                     size_t *out_len);
 
 /* Incremental encode (streaming). */
 hbi_status hbi_tokenizer_manager_encode_incremental(const hbi_tokenizer_manager *manager,

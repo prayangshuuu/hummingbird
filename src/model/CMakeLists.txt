@@ -11,6 +11,9 @@ target_include_directories(hb_model
     PUBLIC "${HB_SRC_DIR}" "${HB_INCLUDE_DIR}")
 
 target_link_libraries(hb_model PUBLIC hb_common hb_memory hb_tensor hb_platform hb_quant hb_graph hb_tokenizer hb_json)
+if(UNIX)
+    target_link_libraries(hb_model PUBLIC m)
+endif()
 
 hb_apply_common(hb_model)
 

@@ -5,8 +5,8 @@
  */
 #include "model/model_internal.h"
 
-#include "json/json.h"
 #include "platform/platform.h"
+#include "json/json.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -403,11 +403,23 @@ hbi_status hbi_model_metadata_get_u32(const hbi_model_metadata *metadata, const 
     char *end = NULL;
     unsigned long val = strtoul(raw, &end, 10);
     if (errno == ERANGE || end == raw || *end != '\0' || val > (unsigned long)UINT32_MAX) {
-        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_u32: invalid uint32 '%s' = '%s'",
-                            key, raw);
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_u32: invalid uint32 '%s' = '%s'", key,
+                            raw);
     }
     *out = (uint32_t)val;
     return HBI_OK;
+}
+
+static inline bool f64_is_finite(double x) {
+    uint64_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    return (bits & UINT64_C(0x7FF0000000000000)) != UINT64_C(0x7FF0000000000000);
+}
+
+static inline bool f32_is_finite(float x) {
+    uint32_t bits = 0u;
+    memcpy(&bits, &x, sizeof(bits));
+    return (bits & UINT32_C(0x7F800000)) != UINT32_C(0x7F800000);
 }
 
 hbi_status hbi_model_metadata_get_f32(const hbi_model_metadata *metadata, const char *key,
@@ -426,14 +438,14 @@ hbi_status hbi_model_metadata_get_f32(const hbi_model_metadata *metadata, const 
     errno = 0;
     char *end = NULL;
     double val = strtod(raw, &end);
-    if (errno == ERANGE || end == raw || *end != '\0' || !isfinite(val)) {
+    if (errno == ERANGE || end == raw || *end != '\0' || !f64_is_finite(val)) {
         return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_f32: invalid float '%s' = '%s'", key,
                             raw);
     }
     float f = (float)val;
-    if (!isfinite(f)) {
-        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_f32: float overflow '%s' = '%s'",
-                            key, raw);
+    if (!f32_is_finite(f)) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0, "metadata_get_f32: float overflow '%s' = '%s'", key,
+                            raw);
     }
     *out = f;
     return HBI_OK;
@@ -565,9 +577,9 @@ static bool has_suffix(const char *s, const char *suffix) {
 static hbi_status session_add_shard(hbi_load_session *session, const char *path,
                                     uint32_t *out_idx) {
     uint32_t new_count = session->num_shards + 1u;
-    hbi_model_shard *new_arr = (hbi_model_shard *)hbi_realloc(
-        session->allocator, session->shards, sizeof(hbi_model_shard) * new_count, 8,
-        HBI_MEM_GENERAL);
+    hbi_model_shard *new_arr =
+        (hbi_model_shard *)hbi_realloc(session->allocator, session->shards,
+                                       sizeof(hbi_model_shard) * new_count, 8, HBI_MEM_GENERAL);
     if (!new_arr) {
         return HBI_ERR_SET(HBI_ERR_OOM, 0, "load session: shards realloc failed");
     }
@@ -867,8 +879,8 @@ static hbi_status load_hf_generation_config_json(hbi_load_session *session) {
         return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "generation_config.json: root is not an object");
     }
 
-    static const char *const k_gen_keys[] = {"eos_token_id", "bos_token_id", "temperature",
-                                             "top_p", "top_k"};
+    static const char *const k_gen_keys[] = {"eos_token_id", "bos_token_id", "temperature", "top_p",
+                                             "top_k"};
     char val_buf[HBI_METADATA_VALUE_MAX];
     char meta_key[HBI_METADATA_KEY_MAX];
 
@@ -895,8 +907,8 @@ static hbi_status load_hf_generation_config_json(hbi_load_session *session) {
 }
 
 static hbi_status load_sharded_safetensors(hbi_load_session *session,
-                                          const hbi_format_handler *handler,
-                                          const char *index_path) {
+                                           const hbi_format_handler *handler,
+                                           const char *index_path) {
     hbi_allocator *a = session->allocator;
     char *json_buf = NULL;
     size_t json_len = 0;
@@ -919,17 +931,16 @@ static hbi_status load_sharded_safetensors(hbi_load_session *session,
     const hbi_json_value *weight_map = hbi_json_object_get(root, "weight_map");
     if (!hbi_json_is_object(weight_map) || hbi_json_object_count(weight_map) == 0) {
         hbi_json_free(root, a);
-        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0,
-                           "safetensors index: missing or empty weight_map");
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "safetensors index: missing or empty weight_map");
     }
 
     size_t wm_count = hbi_json_object_count(weight_map);
-    const char **wm_tensors = (const char **)hbi_alloc(a, sizeof(char *) * wm_count, 8,
-                                                       HBI_MEM_GENERAL);
-    const char **wm_shards = (const char **)hbi_alloc(a, sizeof(char *) * wm_count, 8,
-                                                      HBI_MEM_GENERAL);
-    const char **distinct_shards = (const char **)hbi_alloc(a, sizeof(char *) * wm_count, 8,
-                                                            HBI_MEM_GENERAL);
+    const char **wm_tensors =
+        (const char **)hbi_alloc(a, sizeof(char *) * wm_count, 8, HBI_MEM_GENERAL);
+    const char **wm_shards =
+        (const char **)hbi_alloc(a, sizeof(char *) * wm_count, 8, HBI_MEM_GENERAL);
+    const char **distinct_shards =
+        (const char **)hbi_alloc(a, sizeof(char *) * wm_count, 8, HBI_MEM_GENERAL);
     bool *wm_seen = (bool *)hbi_alloc(a, sizeof(bool) * wm_count, 0, HBI_MEM_GENERAL);
     if (!wm_tensors || !wm_shards || !distinct_shards || !wm_seen) {
         hbi_free(a, wm_tensors);
@@ -1003,8 +1014,7 @@ static hbi_status load_sharded_safetensors(hbi_load_session *session,
         if (st != HBI_OK) {
             goto cleanup_index;
         }
-        st = handler->parse_metadata(session->shards[s].path, a, shard_manifest,
-                                     session->metadata);
+        st = handler->parse_metadata(session->shards[s].path, a, shard_manifest, session->metadata);
         if (st != HBI_OK) {
             hbi_model_manifest_destroy(shard_manifest);
             goto cleanup_index;
@@ -1174,8 +1184,8 @@ hbi_status hbi_model_load(const hbi_load_options *options, hbi_allocator *alloca
             return HBI_ERR_SET(HBI_ERR_OOM, 0, "model load: OOM");
         }
 
-        char *index_path = alloc_join_path(allocator, session->model_dir,
-                                           "model.safetensors.index.json");
+        char *index_path =
+            alloc_join_path(allocator, session->model_dir, "model.safetensors.index.json");
         char *single_st_path = alloc_join_path(allocator, session->model_dir, "model.safetensors");
         if (!index_path || !single_st_path) {
             hbi_free(allocator, index_path);
@@ -1294,9 +1304,9 @@ hbi_status hbi_model_load(const hbi_load_options *options, hbi_allocator *alloca
                 hbi_dir_list_free(entries, entry_count);
                 session->state = HBI_LOAD_STATE_FAILED;
                 hbi_model_load_session_destroy(session);
-                hbi_status err = HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0,
-                                              "model load: no model weights found in '%s'",
-                                              dir_copy ? dir_copy : "");
+                hbi_status err =
+                    HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0, "model load: no model weights found in '%s'",
+                                 dir_copy ? dir_copy : "");
                 if (dir_copy) {
                     hbi_free(allocator, dir_copy);
                 }

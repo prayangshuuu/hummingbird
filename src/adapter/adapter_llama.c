@@ -249,8 +249,8 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
             const float *kb = (const float *)hbi_tensor_cdata(&lw->k_bias);
             const float *vb = (const float *)hbi_tensor_cdata(&lw->v_bias);
             if (!qb || !kb || !vb) {
-                return HBI_ERR_SETF(HBI_ERR_STATE, 0,
-                                    "llama forward: layer %u missing QKV bias", layer);
+                return HBI_ERR_SETF(HBI_ERR_STATE, 0, "llama forward: layer %u missing QKV bias",
+                                    layer);
             }
             for (uint32_t i = 0; i < QH * HD; i++) {
                 ctx->attn_q[i] += qb[i];
@@ -265,8 +265,8 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
             const float *qn_w = (const float *)hbi_tensor_cdata(&lw->q_norm);
             const float *kn_w = (const float *)hbi_tensor_cdata(&lw->k_norm);
             if (!qn_w || !kn_w) {
-                return HBI_ERR_SETF(HBI_ERR_STATE, 0,
-                                    "llama forward: layer %u missing QK norm", layer);
+                return HBI_ERR_SETF(HBI_ERR_STATE, 0, "llama forward: layer %u missing QK norm",
+                                    layer);
             }
             for (uint32_t h = 0; h < QH; h++) {
                 ref_rmsnorm(ctx->attn_q + (size_t)h * HD, qn_w, ctx->attn_q + (size_t)h * HD, HD,
@@ -357,14 +357,13 @@ static hbi_status llama_validate_metadata(const hbi_model_adapter *self,
     }
     const char *arch = hbi_model_metadata_get(md, "architecture");
     if (!is_supported_dense_arch(arch)) {
-        return HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0,
-                            "llama validate: unsupported architecture '%s'",
+        return HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0, "llama validate: unsupported architecture '%s'",
                             arch ? arch : "(null)");
     }
 
     static const char *const k_required[] = {
-        "num_hidden_layers", "hidden_size", "intermediate_size",
-        "num_attention_heads", "vocab_size", "max_position_embeddings",
+        "num_hidden_layers",   "hidden_size", "intermediate_size",
+        "num_attention_heads", "vocab_size",  "max_position_embeddings",
     };
     for (size_t i = 0; i < HB_ARRAY_LEN(k_required); i++) {
         uint32_t v = 0;
@@ -415,8 +414,7 @@ static hbi_status llama_validate_metadata(const hbi_model_adapter *self,
 }
 
 static hbi_status llama_build_descriptor(const hbi_model_adapter *self,
-                                         const hbi_model_metadata *md,
-                                         hbi_model_descriptor *out) {
+                                         const hbi_model_metadata *md, hbi_model_descriptor *out) {
     if (!md || !out) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "llama build_descriptor: NULL arg");
     }
@@ -572,7 +570,8 @@ typedef struct llama_layer_spec {
     size_t offset;
 } llama_layer_spec;
 
-static size_t build_required_layer_specs(const hbi_model_descriptor *desc, llama_layer_spec out[9]) {
+static size_t build_required_layer_specs(const hbi_model_descriptor *desc,
+                                         llama_layer_spec out[9]) {
     int64_t H = (int64_t)desc->hidden_size;
     int64_t Q = (int64_t)(desc->num_attention_heads *
                           (desc->head_dim ? desc->head_dim
@@ -597,9 +596,10 @@ static size_t build_required_layer_specs(const hbi_model_descriptor *desc, llama
     return 9;
 }
 
-static size_t build_optional_layer_specs(const hbi_model_descriptor *desc, llama_layer_spec out[5]) {
-    int64_t HD = (int64_t)(desc->head_dim ? desc->head_dim
-                                          : desc->hidden_size / desc->num_attention_heads);
+static size_t build_optional_layer_specs(const hbi_model_descriptor *desc,
+                                         llama_layer_spec out[5]) {
+    int64_t HD =
+        (int64_t)(desc->head_dim ? desc->head_dim : desc->hidden_size / desc->num_attention_heads);
     int64_t Q = (int64_t)desc->num_attention_heads * HD;
     int64_t KV = (int64_t)desc->num_kv_heads * HD;
 
@@ -614,8 +614,7 @@ static size_t build_optional_layer_specs(const hbi_model_descriptor *desc, llama
     return 5;
 }
 
-static hbi_status llama_register_tensors(const hbi_model_adapter *self,
-                                         const hbi_model_manifest *m,
+static hbi_status llama_register_tensors(const hbi_model_adapter *self, const hbi_model_manifest *m,
                                          const hbi_model_descriptor *desc) {
     HB_UNUSED(self);
     if (!m || !desc) {
@@ -699,7 +698,8 @@ static hbi_status llama_create_context(const hbi_model_adapter *self,
     ctx->hidden_size = desc->hidden_size;
     ctx->num_q_heads = desc->num_attention_heads;
     ctx->num_kv_heads = desc->num_kv_heads ? desc->num_kv_heads : desc->num_attention_heads;
-    ctx->head_dim = desc->head_dim ? desc->head_dim : (desc->hidden_size / desc->num_attention_heads);
+    ctx->head_dim =
+        desc->head_dim ? desc->head_dim : (desc->hidden_size / desc->num_attention_heads);
     ctx->intermediate_size = desc->intermediate_size;
     ctx->vocab_size = desc->vocab_size;
     ctx->rms_norm_eps = desc->rms_norm_eps > 0.0f ? desc->rms_norm_eps : LLAMA_DEFAULT_EPS;
@@ -748,9 +748,8 @@ static hbi_status llama_create_context(const hbi_model_adapter *self,
     }
 
     /* Per-layer KV layout: [num_layers, max_seq, kv_heads, head_dim]. */
-    hbi_shape kv_shape = {.rank = 4,
-                          .dims = {(int64_t)desc->num_layers, (int64_t)max_seq, (int64_t)KH,
-                                   (int64_t)HD}};
+    hbi_shape kv_shape = {
+        .rank = 4, .dims = {(int64_t)desc->num_layers, (int64_t)max_seq, (int64_t)KH, (int64_t)HD}};
     st = hbi_kv_context_create(ctx->kv_manager, max_seq, HBI_DTYPE_FP32, &kv_shape, &kv_shape,
                                &ctx->kv_handle);
     if (st != HBI_OK) {
@@ -863,7 +862,8 @@ static void llama_destroy_context(const hbi_model_adapter *self, hbi_model_conte
 
 static hbi_status bind_one_tensor(llama_context *ctx, const hbi_load_session *s,
                                   const hbi_tensor_entry *e, const hbi_shape *expected,
-                                  hbi_tensor *dst, uint64_t *borrowed_bytes, uint64_t *owned_bytes) {
+                                  hbi_tensor *dst, uint64_t *borrowed_bytes,
+                                  uint64_t *owned_bytes) {
     hbi_status st = check_entry_shape(e, expected);
     if (st != HBI_OK) {
         return st;
@@ -943,8 +943,8 @@ static hbi_status bind_one_tensor(llama_context *ctx, const hbi_load_session *s,
 static bool is_known_llama_tensor(const char *name, uint32_t num_layers,
                                   const llama_layer_spec *req_specs, size_t n_req,
                                   const llama_layer_spec *opt_specs, size_t n_opt) {
-    if (strcmp(name, "model.embed_tokens.weight") == 0 ||
-        strcmp(name, "model.norm.weight") == 0 || strcmp(name, "lm_head.weight") == 0) {
+    if (strcmp(name, "model.embed_tokens.weight") == 0 || strcmp(name, "model.norm.weight") == 0 ||
+        strcmp(name, "lm_head.weight") == 0) {
         return true;
     }
     const char *prefix = "model.layers.";
@@ -1122,10 +1122,10 @@ static hbi_status llama_bind_weights(hbi_model_context *fctx, const hbi_load_ses
         hbi_status bias_st = hbi_model_metadata_get_bool(md, "attention_bias", &cfg_attn_bias);
         if (bias_st == HBI_OK && cfg_attn_bias != has_qkv_bias) {
             free_bound_weights(ctx);
-            return HBI_ERR_SETF(
-                HBI_ERR_CORRUPT, 0,
-                "llama bind_weights: config attention_bias=%s mismatches tensor presence (qkv_bias=%s)",
-                cfg_attn_bias ? "true" : "false", has_qkv_bias ? "true" : "false");
+            return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
+                                "llama bind_weights: config attention_bias=%s mismatches tensor "
+                                "presence (qkv_bias=%s)",
+                                cfg_attn_bias ? "true" : "false", has_qkv_bias ? "true" : "false");
         }
         if (bias_st != HBI_OK && bias_st != HBI_ERR_NOT_FOUND) {
             free_bound_weights(ctx);
@@ -1141,8 +1141,8 @@ static hbi_status llama_bind_weights(hbi_model_context *fctx, const hbi_load_ses
     uint32_t total_manifest = hbi_model_manifest_count(m);
     for (uint32_t i = 0; i < total_manifest; i++) {
         const hbi_tensor_entry *me = hbi_model_manifest_entry(m, i);
-        if (me && !is_known_llama_tensor(me->name, ctx->num_layers, req_specs, n_req, opt_specs,
-                                         n_opt)) {
+        if (me &&
+            !is_known_llama_tensor(me->name, ctx->num_layers, req_specs, n_req, opt_specs, n_opt)) {
             extra_count++;
             HB_LOG_DEBUG("llama bind_weights: ignoring unknown extra tensor '%s'", me->name);
         }
@@ -1380,8 +1380,7 @@ static const float *layer_kv_ptr(const hbi_model_context *fctx, uint32_t layer, 
     if (hbi_kv_context_get_page(ctx->kv_manager, ctx->kv_handle, 0, &page) != HBI_OK || !page) {
         return NULL;
     }
-    const float *base =
-        (const float *)hbi_tensor_cdata(is_v ? &page->v_tensor : &page->k_tensor);
+    const float *base = (const float *)hbi_tensor_cdata(is_v ? &page->v_tensor : &page->k_tensor);
     if (!base) {
         return NULL;
     }

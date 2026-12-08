@@ -346,7 +346,8 @@ hbi_status hbi_hf_added_trie_build(hbi_hf_tokenizer_spec *spec) {
         return HBI_ERR_SET(HBI_ERR_OOM, 0, "added_trie: struct OOM");
     }
     size_t init_cap = spec->num_added_tokens * 8u + 16u;
-    t->nodes = (added_trie_node *)hbi_alloc(a, init_cap * sizeof(added_trie_node), 8, HBI_MEM_GENERAL);
+    t->nodes =
+        (added_trie_node *)hbi_alloc(a, init_cap * sizeof(added_trie_node), 8, HBI_MEM_GENERAL);
     if (!t->nodes) {
         hbi_free(a, t);
         return HBI_ERR_SET(HBI_ERR_OOM, 0, "added_trie: nodes OOM");
@@ -546,8 +547,7 @@ static hbi_status apply_normalizer_step(const hbi_hf_pipeline_step *step, pt_dyn
             return HBI_OK;
         }
         if (step->replace_is_regex) {
-            return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
-                               "normalizer: regex Replace is unsupported");
+            return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "normalizer: regex Replace is unsupported");
         }
         const char *rep = step->replace_content ? step->replace_content : "";
         return pt_buf_replace_all(b, step->replace_pattern, strlen(step->replace_pattern), rep,
@@ -581,8 +581,8 @@ static hbi_status apply_metaspace_and_emit(const hbi_hf_tokenizer_spec *spec,
     if (len == 0u) {
         return HBI_OK;
     }
-    const char *rep = (step->replacement && step->replacement[0] != '\0') ? step->replacement
-                                                                         : "\xE2\x96\x81";
+    const char *rep =
+        (step->replacement && step->replacement[0] != '\0') ? step->replacement : "\xE2\x96\x81";
     size_t rep_len = strlen(rep);
 
     pt_dyn_buf b;
@@ -675,8 +675,8 @@ static hbi_status encode_segment_with_step(const hbi_hf_tokenizer_spec *spec,
     }
 
     case HBI_HF_STEP_SPLIT:
-        return hbi_pretok_split_pattern(step->pattern_id, step->pattern, text, len,
-                                        on_pretok_chunk, ectx);
+        return hbi_pretok_split_pattern(step->pattern_id, step->pattern, text, len, on_pretok_chunk,
+                                        ectx);
 
     case HBI_HF_STEP_SEQUENCE: {
         bool add_prefix = false;
@@ -779,9 +779,8 @@ static hbi_status encode_plain_segment(const hbi_hf_tokenizer_spec *spec, const 
 }
 
 hbi_status hbi_hf_encode_with_options(const hbi_hf_tokenizer_spec *spec, const char *text,
-                                      size_t len, hbi_hf_bpe_cache *cache,
-                                      bool add_special_tokens, bool parse_special,
-                                      hbi_token_sequence *out_seq) {
+                                      size_t len, hbi_hf_bpe_cache *cache, bool add_special_tokens,
+                                      bool parse_special, hbi_token_sequence *out_seq) {
     if (!spec || (!text && len > 0u) || !out_seq) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hf_encode: NULL arg");
     }

@@ -8,11 +8,11 @@
  * (CTest SKIP_RETURN_CODE) so default `ctest` is unaffected when models are absent.
  */
 #include "common/common.h"
-#include "json/json.h"
 #include "memory/memory.h"
 #include "platform/platform.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_hf.h"
+#include "json/json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -162,8 +162,10 @@ static int run_conformance_pair(const char *tok_path, const char *cases_path,
 
         /* Decode ids_with_special (both skip_special=true and skip_special=false) */
         const hbi_json_value *ids_sp = hbi_json_object_get(c, "ids_with_special");
-        const char *exp_dec_skip = hbi_json_as_string(hbi_json_object_get(c, "decoded_skip_special"));
-        const char *exp_dec_keep = hbi_json_as_string(hbi_json_object_get(c, "decoded_keep_special"));
+        const char *exp_dec_skip =
+            hbi_json_as_string(hbi_json_object_get(c, "decoded_skip_special"));
+        const char *exp_dec_keep =
+            hbi_json_as_string(hbi_json_object_get(c, "decoded_keep_special"));
         if (hbi_json_is_array(ids_sp) && exp_dec_skip && exp_dec_keep) {
             hbi_token_sequence_clear(seq);
             size_t id_n = hbi_json_array_count(ids_sp);
@@ -201,8 +203,7 @@ static int run_conformance_pair(const char *tok_path, const char *cases_path,
                 if (hbi_tokenizer_manager_decode_incremental(
                         mgr, dec_state, hbi_token_sequence_get(seq, (uint32_t)j), piece,
                         sizeof(piece), &plen) != HBI_OK ||
-                    !hbi_utf8_validate((const uint8_t *)piece, plen) ||
-                    spos + plen >= dec_cap) {
+                    !hbi_utf8_validate((const uint8_t *)piece, plen) || spos + plen >= dec_cap) {
                     stream_err = true;
                     break;
                 }
@@ -212,8 +213,7 @@ static int run_conformance_pair(const char *tok_path, const char *cases_path,
             if (!stream_err) {
                 if (hbi_tokenizer_manager_decode_flush(mgr, dec_state, piece, sizeof(piece),
                                                        &plen) != HBI_OK ||
-                    !hbi_utf8_validate((const uint8_t *)piece, plen) ||
-                    spos + plen >= dec_cap) {
+                    !hbi_utf8_validate((const uint8_t *)piece, plen) || spos + plen >= dec_cap) {
                     stream_err = true;
                 } else {
                     memcpy(stream_buf + spos, piece, plen);
@@ -291,7 +291,8 @@ int main(int argc, char **argv) {
                 }
             }
             if (!found_dir) {
-                fprintf(stderr, "conformance: missing model directory under '%s' (expected e.g. %s)\n",
+                fprintf(stderr,
+                        "conformance: missing model directory under '%s' (expected e.g. %s)\n",
                         models_dir, k_targets[t].dir_candidates[0]);
                 failed++;
                 continue;

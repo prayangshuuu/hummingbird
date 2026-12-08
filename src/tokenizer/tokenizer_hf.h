@@ -174,8 +174,8 @@ const hbi_tokenizer *hbi_tokenizer_hf_bpe_get(void);
 /* Create a tokenizer manager bound to a loaded hbi_hf_tokenizer_spec.
  * `spec` is borrowed and must outlive the returned manager. */
 hbi_status hbi_tokenizer_hf_manager_create(const hbi_hf_tokenizer_spec *spec,
-                                         hbi_allocator *allocator,
-                                         hbi_tokenizer_manager **out_mgr);
+                                           hbi_allocator *allocator,
+                                           hbi_tokenizer_manager **out_mgr);
 
 /* Optional bounded chunk cache for fast repeated chunk encoding. */
 hbi_status hbi_bpe_cache_create(hbi_allocator *allocator, hbi_hf_bpe_cache **out);
@@ -201,14 +201,12 @@ bool hbi_hf_spec_is_spm(const hbi_hf_tokenizer_spec *spec);
 typedef hbi_status (*hbi_pretok_chunk_fn)(const char *chunk, size_t len, void *ud);
 
 hbi_status hbi_pretok_split_pattern(hbi_hf_split_pattern_id pat_id, const char *raw_pat,
-                                    const char *text, size_t len, hbi_pretok_chunk_fn cb,
-                                    void *ud);
+                                    const char *text, size_t len, hbi_pretok_chunk_fn cb, void *ud);
 
 /* Encode full text using the spec's pipeline + added-token trie. */
 hbi_status hbi_hf_encode_with_options(const hbi_hf_tokenizer_spec *spec, const char *text,
-                                      size_t len, hbi_hf_bpe_cache *cache,
-                                      bool add_special_tokens, bool parse_special,
-                                      hbi_token_sequence *out_seq);
+                                      size_t len, hbi_hf_bpe_cache *cache, bool add_special_tokens,
+                                      bool parse_special, hbi_token_sequence *out_seq);
 
 /* Build/destroy the added-token trie stored on spec (internal). */
 hbi_status hbi_hf_added_trie_build(hbi_hf_tokenizer_spec *spec);
@@ -219,10 +217,9 @@ hbi_status hbi_hf_bpe_init_handle(hbi_hf_tokenizer_spec *spec);
 hbi_status hbi_hf_vtable_encode_with_options(const hbi_tokenizer *self, const char *text,
                                              size_t text_len, bool add_special_tokens,
                                              bool parse_special, hbi_token_sequence *out_seq);
-hbi_status hbi_hf_vtable_decode_with_options(const hbi_tokenizer *self,
-                                             const hbi_token_id *tokens, uint32_t token_count,
-                                             bool skip_special_tokens, char *out_text,
-                                             size_t out_capacity, size_t *out_len);
+hbi_status hbi_hf_vtable_decode_with_options(const hbi_tokenizer *self, const hbi_token_id *tokens,
+                                             uint32_t token_count, bool skip_special_tokens,
+                                             char *out_text, size_t out_capacity, size_t *out_len);
 
 #ifdef __cplusplus
 }

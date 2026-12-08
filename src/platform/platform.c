@@ -996,10 +996,10 @@ hbi_status hbi_dir_list(const char *dir, char ***out_names, size_t *out_count) {
     if (h == INVALID_HANDLE_VALUE) {
         int e = hbi_os_errno();
         free(names);
-        return HBI_ERR_SETF(
-            (e == (int)ERROR_FILE_NOT_FOUND || e == (int)ERROR_PATH_NOT_FOUND) ? HBI_ERR_NOT_FOUND
-                                                                               : HBI_ERR_IO,
-            e, "dir_list: FindFirstFileA '%s' failed", dir);
+        return HBI_ERR_SETF((e == (int)ERROR_FILE_NOT_FOUND || e == (int)ERROR_PATH_NOT_FOUND)
+                                ? HBI_ERR_NOT_FOUND
+                                : HBI_ERR_IO,
+                            e, "dir_list: FindFirstFileA '%s' failed", dir);
     }
     do {
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
@@ -1148,8 +1148,7 @@ hbi_status hbi_file_map_open(hbi_file_map **out, const char *path) {
         if (size > (uint64_t)SIZE_MAX) {
             CloseHandle(fh);
             free(m);
-            return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
-                               "file_map_open: file exceeds address space");
+            return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "file_map_open: file exceeds address space");
         }
 
         HANDLE mh = CreateFileMappingW(fh, NULL, PAGE_READONLY, 0, 0, NULL);
@@ -1212,8 +1211,7 @@ hbi_status hbi_file_map_open(hbi_file_map **out, const char *path) {
         if (size > (uint64_t)SIZE_MAX) {
             close(fd);
             free(m);
-            return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
-                               "file_map_open: file exceeds address space");
+            return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "file_map_open: file exceeds address space");
         }
 
         void *addr = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);

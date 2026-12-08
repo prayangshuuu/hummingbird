@@ -212,8 +212,7 @@ static void test_sampler_and_unsupported_adapter(void) {
     uint16_t raw[4] = {0};
     hbi_shape s14;
     HBI_CHECK_EQ_INT(hbi_shape_init(&s14, (int64_t[]){1, 4}, 2), HBI_OK);
-    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&fp16_logits, HBI_DTYPE_FP16, &s14, raw, sizeof(raw)),
-                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&fp16_logits, HBI_DTYPE_FP16, &s14, raw, sizeof(raw)), HBI_OK);
     uint32_t out_tok = 0;
     HBI_CHECK_EQ_INT(hbi_sampler_greedy(&fp16_logits, &out_tok), HBI_ERR_UNSUPPORTED);
 
@@ -241,7 +240,7 @@ static void test_runtime_generate_controls_tiny_llama(void) {
 
     hbi_allocator *alloc = hbi_allocator_system();
     hbi_load_options opts = {.model_path = "tests/fixtures/tiny_llama",
-                           .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
+                             .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
     hbi_load_session *model = NULL;
     HBI_CHECK_EQ_INT(hbi_model_load(&opts, alloc, &model), HBI_OK);
 
@@ -296,8 +295,7 @@ static void test_runtime_generate_controls_tiny_llama(void) {
         .eos_ids = eos_arr,
         .n_eos = 2,
     };
-    HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, NULL, &eos_cfg, alloc, &s),
-                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, NULL, &eos_cfg, alloc, &s), HBI_OK);
     tok_collector col_eos;
     memset(&col_eos, 0, sizeof(col_eos));
     HBI_CHECK_EQ_INT(hbi_runtime_generate_tokens(s, &tok1, 1, collect_token_cb, &col_eos), HBI_OK);
@@ -407,7 +405,8 @@ static void test_sampler_suite(void) {
     HBI_CHECK_EQ_INT(tok, 1);
     hbi_sampler_destroy(s_tk1);
 
-    /* 2. Determinism: same seed gives identical sequence; different seed diverges on flat logits. */
+    /* 2. Determinism: same seed gives identical sequence; different seed diverges on flat logits.
+     */
     float flat_buf[8] = {0};
     hbi_shape s8 = {.rank = 1, .dims = {8}};
     hbi_tensor t8;
@@ -453,8 +452,8 @@ static void test_sampler_suite(void) {
         exp_sum += exps[i];
     }
     hbi_tensor td;
-    HBI_CHECK_EQ_INT(
-        hbi_tensor_wrap(&td, HBI_DTYPE_FP32, &s5, dist_logits, sizeof(dist_logits)), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&td, HBI_DTYPE_FP32, &s5, dist_logits, sizeof(dist_logits)),
+                     HBI_OK);
     hbi_sampler_config cfg_stat = {.temperature = 1.0f, .top_p = 1.0f, .seed = 777};
     hbi_sampler *s_stat = NULL;
     HBI_CHECK_EQ_INT(hbi_sampler_create(&cfg_stat, 5, alloc, &s_stat), HBI_OK);
@@ -518,8 +517,8 @@ static void test_sampler_suite(void) {
     float rep_pos[3] = {4.0f, 3.0f, 1.0f};
     hbi_shape s3 = {.rank = 1, .dims = {3}};
     hbi_tensor t_rep_pos;
-    HBI_CHECK_EQ_INT(
-        hbi_tensor_wrap(&t_rep_pos, HBI_DTYPE_FP32, &s3, rep_pos, sizeof(rep_pos)), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&t_rep_pos, HBI_DTYPE_FP32, &s3, rep_pos, sizeof(rep_pos)),
+                     HBI_OK);
 
     hbi_sampler_config cfg_rep = {
         .temperature = 0.0f, .repetition_penalty = 2.0f, .penalty_last_n = 2};
@@ -533,11 +532,12 @@ static void test_sampler_suite(void) {
     HBI_CHECK_EQ_INT(hbi_sampler_sample(s_rep, &t_rep_pos, &tok), HBI_OK);
     HBI_CHECK_EQ_INT(tok, 1);
 
-    /* Negative logit case: [-1.0, -1.5, -5.0]; accept token 0 -> -1.0 * 2.0 = -2.0 < -1.5 -> argmax becomes 1! */
+    /* Negative logit case: [-1.0, -1.5, -5.0]; accept token 0 -> -1.0 * 2.0 = -2.0 < -1.5 -> argmax
+     * becomes 1! */
     float rep_neg[3] = {-1.0f, -1.5f, -5.0f};
     hbi_tensor t_rep_neg;
-    HBI_CHECK_EQ_INT(
-        hbi_tensor_wrap(&t_rep_neg, HBI_DTYPE_FP32, &s3, rep_neg, sizeof(rep_neg)), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_tensor_wrap(&t_rep_neg, HBI_DTYPE_FP32, &s3, rep_neg, sizeof(rep_neg)),
+                     HBI_OK);
     HBI_CHECK_EQ_INT(hbi_sampler_sample(s_rep, &t_rep_neg, &tok), HBI_OK);
     HBI_CHECK_EQ_INT(tok, 1);
 

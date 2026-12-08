@@ -6,10 +6,10 @@
  */
 #include "adapter/adapter.h"
 #include "adapter/adapter_llama.h"
-#include "json/json.h"
 #include "model/model.h"
 #include "runtime/generate.h"
 #include "runtime/runtime.h"
+#include "json/json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
