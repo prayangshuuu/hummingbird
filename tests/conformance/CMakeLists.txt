@@ -1,0 +1,12 @@
+# tests/conformance/ — opt-in HuggingFace tokenizer conformance runner (PROMT 19).
+
+add_executable(test_tokenizer_conformance test_tokenizer_conformance.c)
+target_link_libraries(test_tokenizer_conformance PRIVATE hb_tokenizer)
+hb_apply_common(test_tokenizer_conformance)
+
+add_test(NAME conformance_tokenizer
+         COMMAND test_tokenizer_conformance --auto
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(conformance_tokenizer PROPERTIES
+                     LABELS conformance
+                     SKIP_RETURN_CODE 77)

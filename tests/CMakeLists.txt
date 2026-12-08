@@ -15,6 +15,7 @@
 add_subdirectory(integration)
 add_subdirectory(property)
 add_subdirectory(e2e)
+add_subdirectory(conformance)
 
 # Fuzz targets are opt-in (require Clang + libFuzzer).
 option(HB_BUILD_FUZZ "Build libFuzzer fuzz targets (requires Clang)" OFF)

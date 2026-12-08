@@ -3,6 +3,7 @@
  * UTF-8 utilities, token sequence, vocabulary (FNV-1a open-addressing hash
  * table), decode state, tokenizer registry, and tokenizer manager.
  */
+#include "tokenizer/tokenizer_hf.h"
 #include "tokenizer/tokenizer_internal.h"
 
 #include <string.h>
@@ -596,6 +597,7 @@ hbi_status hbi_decode_state_create(hbi_decode_state **out, hbi_allocator *alloca
     }
     memset(s->pending, 0, sizeof(s->pending));
     s->pending_len = 0u;
+    s->stream_started = false;
     s->allocator = allocator;
     *out = s;
     return HBI_OK;
@@ -612,6 +614,7 @@ void hbi_decode_state_reset(hbi_decode_state *state) {
     if (state) {
         memset(state->pending, 0, sizeof(state->pending));
         state->pending_len = 0u;
+        state->stream_started = false;
     }
 }
 
@@ -754,6 +757,13 @@ void hbi_tokenizer_manager_destroy(hbi_tokenizer_manager *manager) {
 
 hbi_status hbi_tokenizer_manager_encode(const hbi_tokenizer_manager *manager, const char *text,
                                         size_t text_len, hbi_token_sequence *out_seq) {
+    return hbi_tokenizer_manager_encode_with_options(manager, text, text_len, true, true, out_seq);
+}
+
+hbi_status hbi_tokenizer_manager_encode_with_options(const hbi_tokenizer_manager *manager,
+                                                     const char *text, size_t text_len,
+                                                     bool add_special_tokens, bool parse_special,
+                                                     hbi_token_sequence *out_seq) {
     if (!manager || !text || !out_seq) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "NULL manager, text, or sequence");
     }
@@ -761,8 +771,16 @@ hbi_status hbi_tokenizer_manager_encode(const hbi_tokenizer_manager *manager, co
         return HBI_ERR_SET(HBI_ERR_STATE, 0, "manager not initialized");
     }
     uint64_t t0 = hbi_time_monotonic_ns();
-    hbi_status st = manager->tokenizer->encode(manager->tokenizer, manager->vocabulary, text,
-                                               text_len, out_seq);
+    hbi_status st;
+    if (manager->tokenizer->name && strcmp(manager->tokenizer->name, "hf_bpe") == 0) {
+        st = hbi_hf_vtable_encode_with_options(manager->tokenizer, text, text_len,
+                                               add_special_tokens, parse_special, out_seq);
+    } else {
+        HB_UNUSED(add_special_tokens);
+        HB_UNUSED(parse_special);
+        st = manager->tokenizer->encode(manager->tokenizer, manager->vocabulary, text, text_len,
+                                        out_seq);
+    }
     uint64_t t1 = hbi_time_monotonic_ns();
     if (st == HBI_OK) {
         hbi_tokenizer_manager *mut = (hbi_tokenizer_manager *)(uintptr_t)manager;
@@ -777,6 +795,15 @@ hbi_status hbi_tokenizer_manager_encode(const hbi_tokenizer_manager *manager, co
 hbi_status hbi_tokenizer_manager_decode(const hbi_tokenizer_manager *manager,
                                         const hbi_token_id *tokens, uint32_t token_count,
                                         char *out_text, size_t out_capacity, size_t *out_len) {
+    return hbi_tokenizer_manager_decode_with_options(manager, tokens, token_count, false, out_text,
+                                                     out_capacity, out_len);
+}
+
+hbi_status hbi_tokenizer_manager_decode_with_options(const hbi_tokenizer_manager *manager,
+                                                     const hbi_token_id *tokens,
+                                                     uint32_t token_count,
+                                                     bool skip_special_tokens, char *out_text,
+                                                     size_t out_capacity, size_t *out_len) {
     if (!manager || (!tokens && token_count > 0u) || !out_text || !out_len) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "NULL argument");
     }
@@ -784,8 +811,16 @@ hbi_status hbi_tokenizer_manager_decode(const hbi_tokenizer_manager *manager,
         return HBI_ERR_SET(HBI_ERR_STATE, 0, "manager not initialized");
     }
     uint64_t t0 = hbi_time_monotonic_ns();
-    hbi_status st = manager->tokenizer->decode(manager->tokenizer, manager->vocabulary, tokens,
-                                               token_count, out_text, out_capacity, out_len);
+    hbi_status st;
+    if (manager->tokenizer->name && strcmp(manager->tokenizer->name, "hf_bpe") == 0) {
+        st = hbi_hf_vtable_decode_with_options(manager->tokenizer, tokens, token_count,
+                                               skip_special_tokens, out_text, out_capacity,
+                                               out_len);
+    } else {
+        HB_UNUSED(skip_special_tokens);
+        st = manager->tokenizer->decode(manager->tokenizer, manager->vocabulary, tokens,
+                                        token_count, out_text, out_capacity, out_len);
+    }
     uint64_t t1 = hbi_time_monotonic_ns();
     if (st == HBI_OK) {
         hbi_tokenizer_manager *mut = (hbi_tokenizer_manager *)(uintptr_t)manager;
@@ -828,6 +863,18 @@ hbi_status hbi_tokenizer_manager_decode_incremental(const hbi_tokenizer_manager 
     }
     return manager->tokenizer->decode_incremental(manager->tokenizer, manager->vocabulary, token,
                                                   state, out_text, out_capacity, out_len);
+}
+
+hbi_status hbi_tokenizer_manager_decode_flush(const hbi_tokenizer_manager *manager,
+                                              hbi_decode_state *state, char *out_text,
+                                              size_t out_capacity, size_t *out_len) {
+    hbi_status st = hbi_tokenizer_manager_decode_incremental(manager, state, HBI_TOKEN_INVALID_ID,
+                                                             out_text, out_capacity, out_len);
+    if (st == HBI_OK) {
+        state->pending_len = 0u;
+        state->stream_started = false;
+    }
+    return st;
 }
 
 void hbi_tokenizer_manager_free_context(const hbi_tokenizer_manager *manager,

@@ -214,8 +214,15 @@ hbi_status hbi_hf_encode_with_options(const hbi_hf_tokenizer_spec *spec, const c
 hbi_status hbi_hf_added_trie_build(hbi_hf_tokenizer_spec *spec);
 void hbi_hf_added_trie_destroy(hbi_allocator *a, hbi_hf_added_trie *trie);
 
-/* Exposed for internal initialization by tokenizer_hf_load. */
+/* Exposed for internal initialization & manager option forwarding. */
 hbi_status hbi_hf_bpe_init_handle(hbi_hf_tokenizer_spec *spec);
+hbi_status hbi_hf_vtable_encode_with_options(const hbi_tokenizer *self, const char *text,
+                                             size_t text_len, bool add_special_tokens,
+                                             bool parse_special, hbi_token_sequence *out_seq);
+hbi_status hbi_hf_vtable_decode_with_options(const hbi_tokenizer *self,
+                                             const hbi_token_id *tokens, uint32_t token_count,
+                                             bool skip_special_tokens, char *out_text,
+                                             size_t out_capacity, size_t *out_len);
 
 #ifdef __cplusplus
 }

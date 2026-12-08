@@ -253,25 +253,43 @@ hbi_status hbi_tokenizer_manager_create(hbi_tokenizer_manager **out, const hbi_t
 
 void hbi_tokenizer_manager_destroy(hbi_tokenizer_manager *manager); /* NULL-safe */
 
-/* Full encode: text → token sequence. */
+/* Full encode: text → token sequence (default: add_special_tokens=true, parse_special=true). */
 hbi_status hbi_tokenizer_manager_encode(const hbi_tokenizer_manager *manager, const char *text,
                                         size_t text_len, hbi_token_sequence *out_seq);
 
-/* Full decode: token sequence → text. */
+/* Full encode with explicit special-token template and parsing flags. */
+hbi_status hbi_tokenizer_manager_encode_with_options(const hbi_tokenizer_manager *manager,
+                                                     const char *text, size_t text_len,
+                                                     bool add_special_tokens, bool parse_special,
+                                                     hbi_token_sequence *out_seq);
+
+/* Full decode: token sequence → text (default: skip_special_tokens=false). */
 hbi_status hbi_tokenizer_manager_decode(const hbi_tokenizer_manager *manager,
                                         const hbi_token_id *tokens, uint32_t token_count,
                                         char *out_text, size_t out_capacity, size_t *out_len);
+
+/* Full decode with explicit skip_special_tokens control. */
+hbi_status hbi_tokenizer_manager_decode_with_options(const hbi_tokenizer_manager *manager,
+                                                     const hbi_token_id *tokens,
+                                                     uint32_t token_count,
+                                                     bool skip_special_tokens, char *out_text,
+                                                     size_t out_capacity, size_t *out_len);
 
 /* Incremental encode (streaming). */
 hbi_status hbi_tokenizer_manager_encode_incremental(const hbi_tokenizer_manager *manager,
                                                     void **encode_context, const char *text,
                                                     size_t text_len, hbi_token_sequence *out_seq);
 
-/* Incremental decode (one token at a time). */
+/* Incremental decode (one token at a time; pass HBI_TOKEN_INVALID_ID to flush). */
 hbi_status hbi_tokenizer_manager_decode_incremental(const hbi_tokenizer_manager *manager,
                                                     hbi_decode_state *state, hbi_token_id token,
                                                     char *out_text, size_t out_capacity,
                                                     size_t *out_len);
+
+/* Flush any trailing incomplete UTF-8 bytes in `state`, replacing leftovers with U+FFFD. */
+hbi_status hbi_tokenizer_manager_decode_flush(const hbi_tokenizer_manager *manager,
+                                              hbi_decode_state *state, char *out_text,
+                                              size_t out_capacity, size_t *out_len);
 
 /* Free an encode context previously allocated by encode_incremental. */
 void hbi_tokenizer_manager_free_context(const hbi_tokenizer_manager *manager, void *encode_context);

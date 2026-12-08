@@ -65,6 +65,7 @@ struct hbi_vocabulary {
 struct hbi_decode_state {
     uint8_t pending[4];   /* partial UTF-8 bytes from previous call */
     uint32_t pending_len; /* 0-3 bytes buffered */
+    bool stream_started;  /* true after first non-special token processed */
     hbi_allocator *allocator;
 };
 

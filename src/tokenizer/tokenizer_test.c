@@ -1296,6 +1296,139 @@ static void test_spm_metaspace_and_byte_fallback_off(void) {
     run_synthetic_spm_case(alloc, tmp, "first", false, "\xC3\xA9", exp_unk, 2);
 }
 
+/* ── PROMT 19 tests: streaming UTF-8 decode & encode options ─────────────── */
+
+static void test_streaming_decode_and_encode_options(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+
+    /* 1. SPM streaming decode: <s> + "▁hello" + "▁world" + 4 fallback tokens for 😀. */
+    hbi_hf_tokenizer_spec *spm_spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load("tests/fixtures/tok_spm", alloc, &spm_spec), HBI_OK);
+    hbi_tokenizer_manager *spm_mgr = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(spm_spec, alloc, &spm_mgr), HBI_OK);
+
+    hbi_decode_state *st = NULL;
+    HBI_CHECK_EQ_INT(hbi_decode_state_create(&st, alloc), HBI_OK);
+
+    hbi_token_id bos = hbi_vocabulary_lookup(spm_spec->vocab, "<s>");
+    hbi_token_id t_hello = hbi_vocabulary_lookup(spm_spec->vocab, "\xE2\x96\x81hello");
+    hbi_token_id t_world = hbi_vocabulary_lookup(spm_spec->vocab, "\xE2\x96\x81world");
+    hbi_token_id fb_f0 = hbi_vocabulary_lookup(spm_spec->vocab, "<0xF0>");
+    hbi_token_id fb_9f = hbi_vocabulary_lookup(spm_spec->vocab, "<0x9F>");
+    hbi_token_id fb_98 = hbi_vocabulary_lookup(spm_spec->vocab, "<0x98>");
+    hbi_token_id fb_80 = hbi_vocabulary_lookup(spm_spec->vocab, "<0x80>");
+    HBI_CHECK(bos != HBI_TOKEN_INVALID_ID && t_hello != HBI_TOKEN_INVALID_ID &&
+              t_world != HBI_TOKEN_INVALID_ID && fb_f0 != HBI_TOKEN_INVALID_ID &&
+              fb_9f != HBI_TOKEN_INVALID_ID && fb_98 != HBI_TOKEN_INVALID_ID &&
+              fb_80 != HBI_TOKEN_INVALID_ID);
+
+    const hbi_token_id stream_ids[7] = {bos, t_hello, t_world, fb_f0, fb_9f, fb_98, fb_80};
+    const char *exp_chunks[7] = {"", "hello", " world", "", "", "", "\xF0\x9F\x98\x80"};
+    char chunk[64];
+    size_t chunk_len = 0u;
+    char full[128];
+    size_t full_len = 0u;
+    for (int i = 0; i < 7; i++) {
+        HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_incremental(spm_mgr, st, stream_ids[i], chunk,
+                                                                  sizeof(chunk), &chunk_len),
+                         HBI_OK);
+        HBI_CHECK_STR_EQ(chunk, exp_chunks[i]);
+        HBI_CHECK(hbi_utf8_validate((const uint8_t *)chunk, chunk_len));
+        memcpy(full + full_len, chunk, chunk_len);
+        full_len += chunk_len;
+    }
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_flush(spm_mgr, st, chunk, sizeof(chunk),
+                                                          &chunk_len),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT((int)chunk_len, 0);
+    full[full_len] = '\0';
+    HBI_CHECK_STR_EQ(full, "hello world\xF0\x9F\x98\x80");
+
+    /* Incomplete trailing UTF-8 sequence flushes U+FFFD, mid-stream broken byte recovers cleanly. */
+    hbi_decode_state_reset(st);
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_incremental(spm_mgr, st, fb_f0, chunk,
+                                                              sizeof(chunk), &chunk_len),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT((int)chunk_len, 0);
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_incremental(spm_mgr, st, fb_9f, chunk,
+                                                              sizeof(chunk), &chunk_len),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT((int)chunk_len, 0);
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_flush(spm_mgr, st, chunk, sizeof(chunk),
+                                                          &chunk_len),
+                     HBI_OK);
+    HBI_CHECK_STR_EQ(chunk, "\xEF\xBF\xBD");
+
+    hbi_token_id lit_a = hbi_vocabulary_lookup(spm_spec->vocab, "a");
+    HBI_CHECK(lit_a != HBI_TOKEN_INVALID_ID);
+    hbi_decode_state_reset(st);
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_incremental(spm_mgr, st, fb_f0, chunk,
+                                                              sizeof(chunk), &chunk_len),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT((int)chunk_len, 0);
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_incremental(spm_mgr, st, lit_a, chunk,
+                                                              sizeof(chunk), &chunk_len),
+                     HBI_OK);
+    HBI_CHECK_STR_EQ(chunk, "\xEF\xBF\xBD" "a");
+
+    /* Encode options on tok_spm: add_special_tokens=false suppresses <s>. */
+    hbi_token_sequence *seq = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq, alloc), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_encode_with_options(spm_mgr, "hello", 5u, false, true,
+                                                               seq),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq), 1);
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_get(seq, 0u), (int)t_hello);
+
+    /* 2. ByteLevel streaming decode & parse_special option on tok_bytelevel. */
+    hbi_hf_tokenizer_spec *bl_spec = NULL;
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_hf_load("tests/fixtures/tok_bytelevel", alloc, &bl_spec), HBI_OK);
+    hbi_tokenizer_manager *bl_mgr = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(bl_spec, alloc, &bl_mgr), HBI_OK);
+
+    const char *sample = "hello \xE4\xB8\xAD\xE6\x96\x87 \xF0\x9F\x98\x80";
+    hbi_token_sequence_clear(seq);
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_encode(bl_mgr, sample, strlen(sample), seq), HBI_OK);
+    hbi_decode_state_reset(st);
+    full_len = 0u;
+    for (uint32_t i = 0; i < hbi_token_sequence_count(seq); i++) {
+        HBI_CHECK_EQ_INT(
+            hbi_tokenizer_manager_decode_incremental(bl_mgr, st, hbi_token_sequence_get(seq, i),
+                                                     chunk, sizeof(chunk), &chunk_len),
+            HBI_OK);
+        HBI_CHECK(hbi_utf8_validate((const uint8_t *)chunk, chunk_len));
+        memcpy(full + full_len, chunk, chunk_len);
+        full_len += chunk_len;
+    }
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_decode_flush(bl_mgr, st, chunk, sizeof(chunk),
+                                                          &chunk_len),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT((int)chunk_len, 0);
+    full[full_len] = '\0';
+    HBI_CHECK_STR_EQ(full, sample);
+
+    /* parse_special=true vs false via manager API. */
+    const char *with_sp = "<|endoftext|>hi";
+    hbi_token_sequence_clear(seq);
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_encode_with_options(bl_mgr, with_sp, strlen(with_sp),
+                                                               false, true, seq),
+                     HBI_OK);
+    uint32_t count_parsed = hbi_token_sequence_count(seq);
+    hbi_token_sequence_clear(seq);
+    HBI_CHECK_EQ_INT(hbi_tokenizer_manager_encode_with_options(bl_mgr, with_sp, strlen(with_sp),
+                                                               false, false, seq),
+                     HBI_OK);
+    HBI_CHECK(hbi_token_sequence_count(seq) > count_parsed);
+
+    hbi_token_sequence_destroy(seq);
+    hbi_decode_state_destroy(st);
+    hbi_tokenizer_manager_destroy(bl_mgr);
+    hbi_hf_tokenizer_spec_destroy(bl_spec);
+    hbi_tokenizer_manager_destroy(spm_mgr);
+    hbi_hf_tokenizer_spec_destroy(spm_spec);
+}
+
 /* ── main ─────────────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -1364,6 +1497,9 @@ int main(void) {
     /* PROMT 18: SentencePiece-style BPE, Metaspace, byte fallback. */
     HBI_RUN(test_spm_expected_cases_and_roundtrip);
     HBI_RUN(test_spm_metaspace_and_byte_fallback_off);
+
+    /* PROMT 19: Streaming UTF-8 decode & encode options. */
+    HBI_RUN(test_streaming_decode_and_encode_options);
 
     return HBI_TEST_END();
 }
