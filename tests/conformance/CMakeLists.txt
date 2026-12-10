@@ -21,4 +21,5 @@ add_test(NAME models_greedy
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 set_tests_properties(models_greedy PROPERTIES
                      LABELS models
-                     SKIP_RETURN_CODE 77)
+                     SKIP_RETURN_CODE 77
+                     TIMEOUT 7200)

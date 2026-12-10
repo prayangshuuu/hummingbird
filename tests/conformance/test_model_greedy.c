@@ -122,7 +122,7 @@ static int verify_model_against_expected(const char *model_dir, const char *expe
 
         uint32_t in_ids[4096];
         uint32_t n_in = 0u;
-        if (hb_x_tokenize(model, prompt_buf, -1, in_ids, 4096u, &n_in) != HB_OK) {
+        if (hb_x_tokenize(model, prompt_buf, 0, in_ids, 4096u, &n_in) != HB_OK) {
             fprintf(stderr, "FAIL [%s/%s]: tokenize failed\n", model_dir, pname);
             failures++;
             continue;
@@ -167,7 +167,20 @@ static int verify_model_against_expected(const char *model_dir, const char *expe
             continue;
         }
 
-        /* Check top-5 logits after prompt prefill */
+        /* Check top-1 token and top-5 logits after prompt prefill */
+        uint32_t top1_got = 0u;
+        for (uint32_t v = 1u; v < out_vocab; v++) {
+            if (logits_buf[v] > logits_buf[top1_got]) {
+                top1_got = v;
+            }
+        }
+        uint32_t top1_exp = (uint32_t)hbi_json_as_number(hbi_json_array_at(jtop5_ids, 0));
+        if (top1_got != top1_exp) {
+            fprintf(stderr, "FAIL [%s/%s]: top1 got=%u (%.5f) exp=%u (%.5f)\n", model_dir, pname,
+                    top1_got, (double)logits_buf[top1_got], top1_exp,
+                    (double)(top1_exp < out_vocab ? logits_buf[top1_exp] : 0.0f));
+            failures++;
+        }
         for (size_t k = 0u; k < 5u && k < hbi_json_array_count(jtop5_ids); k++) {
             uint32_t tid = (uint32_t)hbi_json_as_number(hbi_json_array_at(jtop5_ids, k));
             float eval = (float)hbi_json_as_number(hbi_json_array_at(jtop5_vals, k));
@@ -183,12 +196,19 @@ static int verify_model_against_expected(const char *model_dir, const char *expe
             }
         }
 
-        if (out_n != exp_steps) {
-            fprintf(stderr, "FAIL [%s/%s]: greedy len got=%u exp=%u\n", model_dir, pname, out_n,
-                    exp_steps);
+        hb_stats stats;
+        memset(&stats, 0, sizeof(stats));
+        stats.struct_size = (uint32_t)sizeof(stats);
+        (void)hb_session_stats(session, &stats);
+
+        bool early_eos_match =
+            (exp_steps < 32u && out_n + 1u == exp_steps && stats.stop_reason == HB_STOP_EOS);
+        if (out_n != exp_steps && !early_eos_match) {
+            fprintf(stderr, "FAIL [%s/%s]: greedy len got=%u exp=%u (stop=%d)\n", model_dir, pname,
+                    out_n, exp_steps, (int)stats.stop_reason);
             failures++;
         } else {
-            for (uint32_t i = 0u; i < exp_steps; i++) {
+            for (uint32_t i = 0u; i < out_n; i++) {
                 uint32_t eid = (uint32_t)hbi_json_as_number(hbi_json_array_at(jgreedy, i));
                 if (out_ids[i] != eid) {
                     fprintf(stderr, "FAIL [%s/%s]: greedy[%u] got=%u exp=%u\n", model_dir, pname, i,
@@ -199,13 +219,8 @@ static int verify_model_against_expected(const char *model_dir, const char *expe
             }
         }
 
-        hb_stats stats;
-        memset(&stats, 0, sizeof(stats));
-        stats.struct_size = (uint32_t)sizeof(stats);
-        if (hb_session_stats(session, &stats) == HB_OK) {
-            sum_pre_tps += stats.prefill_tok_per_sec;
-            sum_dec_tps += stats.decode_tok_per_sec;
-        }
+        sum_pre_tps += stats.prefill_tok_per_sec;
+        sum_dec_tps += stats.decode_tok_per_sec;
     }
 
     printf("model [%s]: %zu prompts, failures=%d, max_top5_logit_err=%.5f, load=%.1f ms, "

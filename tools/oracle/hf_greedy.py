@@ -26,7 +26,7 @@ def main() -> int:
 
     try:
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
     except ImportError as exc:
         print(
             "ERROR: 'transformers' and 'torch' are required in your virtualenv.\n"
@@ -39,16 +39,38 @@ def main() -> int:
         prompts_doc = json.load(f)
 
     tok = AutoTokenizer.from_pretrained(args.model_dir)
-    model = AutoModelForCausalLM.from_pretrained(args.model_dir, torch_dtype=torch.float32)
+    tok_json_path = os.path.join(args.model_dir, "tokenizer.json")
+    fast_tok = None
+    if os.path.isfile(tok_json_path):
+        from tokenizers import Tokenizer
+
+        fast_tok = Tokenizer.from_file(tok_json_path)
+
+    model = AutoModelForCausalLM.from_pretrained(args.model_dir, dtype=torch.float32)
     model.eval()
     model.to("cpu")
+
+    gen_cfg = GenerationConfig(
+        max_new_tokens=args.steps,
+        do_sample=False,
+        repetition_penalty=1.0,
+        use_cache=True,
+        eos_token_id=model.generation_config.eos_token_id,
+        pad_token_id=tok.eos_token_id,
+    )
 
     results: list[dict[str, Any]] = []
     for item in prompts_doc["prompts"]:
         msgs = item["messages"]
         rendered = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        enc = tok(rendered, return_tensors="pt", add_special_tokens=False)
-        input_ids = enc["input_ids"]
+        if fast_tok is not None:
+            input_ids = torch.tensor(
+                [fast_tok.encode(rendered, add_special_tokens=False).ids],
+                dtype=torch.long,
+            )
+        else:
+            enc = tok(rendered, return_tensors="pt", add_special_tokens=False)
+            input_ids = enc["input_ids"]
 
         with torch.no_grad():
             out = model(input_ids=input_ids, use_cache=True)
@@ -57,10 +79,7 @@ def main() -> int:
 
             gen_out = model.generate(
                 input_ids=input_ids,
-                max_new_tokens=args.steps,
-                do_sample=False,
-                use_cache=True,
-                pad_token_id=tok.eos_token_id,
+                generation_config=gen_cfg,
             )
             greedy_ids = gen_out[0, input_ids.shape[1] :].tolist()
             text = tok.decode(greedy_ids, skip_special_tokens=True)
