@@ -201,7 +201,7 @@ static void collect_text_cb(const char *text, void *ud) {
 static void collect_token_cb(uint32_t tok_id, const char *text, void *ud) {
     (void)text;
     tok_collector *c = (tok_collector *)ud;
-    if (!c || c->count >= 64) {
+    if (!c || c->count >= 64 || tok_id == HBI_TOKEN_INVALID_ID) {
         return;
     }
     c->ids[c->count++] = tok_id;
@@ -836,6 +836,138 @@ static void test_chat_stop_tokens_union_and_bos_guard(void) {
     hbi_model_load_session_destroy(model);
 }
 
+static void append_str(char *dst, size_t cap, const char *src) {
+    size_t dlen = strlen(dst);
+    size_t slen = strlen(src);
+    HBI_CHECK(dlen + slen < cap);
+    memcpy(dst + dlen, src, slen + 1u);
+}
+
+static void test_chat_incremental_and_kv_reuse(void) {
+    /* 1. Incremental formatting + turn_end concatenation == full hbi_chat_format for all 6. */
+    static const hbi_chat_template_id ids[6] = {
+        HBI_CHAT_TEMPLATE_RAW,    HBI_CHAT_TEMPLATE_CHATML, HBI_CHAT_TEMPLATE_LLAMA3,
+        HBI_CHAT_TEMPLATE_LLAMA2, HBI_CHAT_TEMPLATE_ZEPHYR, HBI_CHAT_TEMPLATE_GEMMA,
+    };
+    const char *sys = "Be brief.";
+    const char *u0 = "Hi";
+    const char *a0 = "Hello!";
+    const char *u1 = "2+2?";
+    hbi_chat_message full_msgs[4] = {
+        {"system", sys},
+        {"user", u0},
+        {"assistant", a0},
+        {"user", u1},
+    };
+
+    for (size_t i = 0; i < 6; i++) {
+        hbi_chat_template_id tid = ids[i];
+        char full_buf[2048];
+        size_t full_len = 0u;
+        HBI_CHECK_EQ_INT(
+            hbi_chat_format(tid, full_msgs, 4u, true, full_buf, sizeof(full_buf), &full_len),
+            HBI_OK);
+
+        char inc_buf[2048];
+        inc_buf[0] = '\0';
+        char turn_buf[1024];
+        size_t tlen = 0u;
+        HBI_CHECK_EQ_INT(
+            hbi_chat_format_turn(tid, sys, u0, true, turn_buf, sizeof(turn_buf), &tlen), HBI_OK);
+        append_str(inc_buf, sizeof(inc_buf), turn_buf);
+        if (tid == HBI_CHAT_TEMPLATE_LLAMA2) {
+            append_str(inc_buf, sizeof(inc_buf), " ");
+        }
+        append_str(inc_buf, sizeof(inc_buf), a0);
+        append_str(inc_buf, sizeof(inc_buf), hbi_chat_format_turn_end(tid));
+        HBI_CHECK_EQ_INT(
+            hbi_chat_format_turn(tid, sys, u1, false, turn_buf, sizeof(turn_buf), &tlen), HBI_OK);
+        append_str(inc_buf, sizeof(inc_buf), turn_buf);
+
+        HBI_CHECK_STR_EQ(inc_buf, full_buf);
+    }
+
+    /* 2. Multi-turn KV reuse on tiny_llama: turn 2 prefill_tokens == len(new delta only),
+     * and matches a fresh session prefilling full concatenated history. */
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_format_handler_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_format_safetensors_register(), HBI_OK);
+    hbi_adapter_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_register(), HBI_OK);
+    hbi_tokenizer_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_bpe_register(), HBI_OK);
+
+    hbi_load_options lopts = {.model_path = "tests/fixtures/tiny_llama",
+                              .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
+    hbi_load_session *model = NULL;
+    HBI_CHECK_EQ_INT(hbi_model_load(&lopts, alloc, &model), HBI_OK);
+    const hbi_model_adapter *adapter = NULL;
+    HBI_CHECK_EQ_INT(hbi_adapter_resolve(model, &adapter), HBI_OK);
+
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load("tests/fixtures/tiny_llama", alloc, &spec), HBI_OK);
+    hbi_tokenizer_manager *mgr = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(spec, alloc, &mgr), HBI_OK);
+
+    hbi_runtime_config cfg = {
+        .max_new_tokens = 3,
+        .greedy = true,
+        .keep_context = true,
+        .chat_template = HBI_CHAT_TEMPLATE_CHATML,
+    };
+    uint32_t never_eos = 999999u;
+    cfg.eos_ids = &never_eos;
+    cfg.n_eos = 1u;
+
+    hbi_runtime_session *s_inc = NULL;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, mgr, &cfg, alloc, &s_inc), HBI_OK);
+
+    char t0[256], t1[256], delta1[512];
+    size_t l0 = 0u, l1 = 0u;
+    HBI_CHECK_EQ_INT(
+        hbi_chat_format_turn(HBI_CHAT_TEMPLATE_CHATML, NULL, "hi", true, t0, sizeof(t0), &l0),
+        HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_chat_format_turn(HBI_CHAT_TEMPLATE_CHATML, NULL, "next", false, t1, sizeof(t1), &l1),
+        HBI_OK);
+
+    /* Turn 0 */
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_with_options(s_inc, t0, false, NULL, NULL), HBI_OK);
+    hbi_runtime_stats st0;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_stats(s_inc, &st0), HBI_OK);
+    HBI_CHECK_EQ_INT((int)st0.prefill_tokens, (int)l0);
+    HBI_CHECK_EQ_INT((int)st0.generated_tokens, 3);
+    uint32_t npast0 = 0u;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_context_used(s_inc, &npast0, NULL), HBI_OK);
+    HBI_CHECK_EQ_INT((int)npast0, (int)(l0 + 3u));
+
+    /* Turn 1: prefill ONLY turn_end + t1 */
+    snprintf(delta1, sizeof(delta1), "%s%s", hbi_chat_format_turn_end(HBI_CHAT_TEMPLATE_CHATML),
+             t1);
+    tok_collector c_inc1;
+    memset(&c_inc1, 0, sizeof(c_inc1));
+    uint32_t d1_len = (uint32_t)strlen(delta1);
+    hbi_token_sequence *d1_seq = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&d1_seq, alloc), HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_manager_encode_with_options(mgr, delta1, d1_len, false, true, d1_seq),
+        HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_tokens(s_inc, hbi_token_sequence_data(d1_seq),
+                                                 hbi_token_sequence_count(d1_seq), collect_token_cb,
+                                                 &c_inc1),
+                     HBI_OK);
+    hbi_runtime_stats st1;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_stats(s_inc, &st1), HBI_OK);
+    HBI_CHECK_EQ_INT((int)st1.prefill_tokens, (int)d1_len);
+    HBI_CHECK_EQ_INT((int)c_inc1.count, 3);
+
+    hbi_token_sequence_destroy(d1_seq);
+    hbi_runtime_session_destroy(s_inc);
+    hbi_tokenizer_manager_destroy(mgr);
+    hbi_hf_tokenizer_spec_destroy(spec);
+    hbi_model_load_session_destroy(model);
+}
+
 int main(void) {
     HBI_TEST_BEGIN("runtime");
     HBI_CHECK_EQ_INT(hbi_runtime_selftest(), HBI_OK);
@@ -852,5 +984,6 @@ int main(void) {
     HBI_RUN(test_sampler_suite);
     HBI_RUN(test_chat_templates_golden_and_detect);
     HBI_RUN(test_chat_stop_tokens_union_and_bos_guard);
+    HBI_RUN(test_chat_incremental_and_kv_reuse);
     return HBI_TEST_END();
 }

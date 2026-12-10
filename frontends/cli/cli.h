@@ -1,4 +1,4 @@
-/* cli.h — Shared CLI declarations and argument parser (PROMT 22). */
+/* cli.h — Shared CLI declarations and argument parser (PROMT 22–23). */
 #ifndef HB_CLI_H
 #define HB_CLI_H
 
@@ -6,11 +6,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct hb_cli_run_opts {
+typedef struct hb_cli_common_opts {
     const char *model_path;
-    const char *prompt;
-    const char *prompt_file;
     const char *system_prompt;
+    const char *chat_template;
     uint32_t max_tokens;
     float temperature;
     int top_k;
@@ -20,18 +19,31 @@ typedef struct hb_cli_run_opts {
     uint64_t seed;
     int threads;
     uint32_t ctx_len;
-    bool chat_mode;
     bool raw_mode;
     bool no_stats;
     bool verbose;
     bool help;
+} hb_cli_common_opts;
+
+typedef struct hb_cli_run_opts {
+    hb_cli_common_opts common;
+    const char *prompt;
+    const char *prompt_file;
+    bool chat_mode;
 } hb_cli_run_opts;
 
-/* Parse `hb run` options (argv[0..argc-1] starting after `run`).
- * Returns 0 on success, 1 on usage error (prints message to stderr). */
+typedef struct hb_cli_chat_opts {
+    hb_cli_common_opts common;
+} hb_cli_chat_opts;
+
+/* Parse `hb run` options (argv[0..argc-1] starting after `run`). */
 int hb_cli_parse_run_args(int argc, char **argv, hb_cli_run_opts *out);
 
-/* Execute `hb run` subcommand. Returns 0=ok, 1=usage, 2=load, 3=generate. */
+/* Parse `hb chat` options (argv[0..argc-1] starting after `chat`). */
+int hb_cli_parse_chat_args(int argc, char **argv, hb_cli_chat_opts *out);
+
+/* Execute `hb run` / `hb chat` subcommands. Returns 0=ok, 1=usage, 2=load, 3=generate. */
 int hb_cmd_run(int argc, char **argv);
+int hb_cmd_chat(int argc, char **argv);
 
 #endif /* HB_CLI_H */

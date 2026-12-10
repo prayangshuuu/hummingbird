@@ -403,6 +403,24 @@ hbi_status hbi_runtime_session_stats(const hbi_runtime_session *s, hbi_runtime_s
     return HBI_OK;
 }
 
+hbi_status hbi_runtime_session_context_used(const hbi_runtime_session *s, uint32_t *out_n_past,
+                                            uint32_t *out_ctx_len) {
+    if (!s) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "runtime_session_context_used: NULL session");
+    }
+    if (out_n_past) {
+        *out_n_past = s->n_past;
+    }
+    if (out_ctx_len) {
+        *out_ctx_len = s->descriptor.max_seq_length;
+    }
+    return HBI_OK;
+}
+
+hbi_chat_template_id hbi_runtime_session_chat_template(const hbi_runtime_session *s) {
+    return s ? s->chat_template : HBI_CHAT_TEMPLATE_RAW;
+}
+
 void hbi_session_clear_cancel(hbi_runtime_session *s) {
     if (s) {
         atomic_store_explicit(&s->cancel_flag, false, memory_order_release);

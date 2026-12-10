@@ -425,3 +425,108 @@ hbi_status hbi_chat_format(hbi_chat_template_id id, const hbi_chat_message *msgs
     }
     return HBI_OK;
 }
+
+const char *hbi_chat_format_turn_end(hbi_chat_template_id id) {
+    switch (id) {
+    case HBI_CHAT_TEMPLATE_CHATML:
+        return "<|im_end|>\n";
+    case HBI_CHAT_TEMPLATE_LLAMA3:
+        return "<|eot_id|>";
+    case HBI_CHAT_TEMPLATE_LLAMA2:
+        return " </s>";
+    case HBI_CHAT_TEMPLATE_ZEPHYR:
+        return "</s>\n";
+    case HBI_CHAT_TEMPLATE_GEMMA:
+        return "<end_of_turn>\n";
+    case HBI_CHAT_TEMPLATE_RAW:
+    case HBI_CHAT_TEMPLATE_AUTO:
+    default:
+        return "";
+    }
+}
+
+hbi_status hbi_chat_format_turn(hbi_chat_template_id id, const char *system_prompt,
+                                const char *user_prompt, bool is_first_turn, char *out, size_t cap,
+                                size_t *out_len) {
+    if (is_first_turn) {
+        hbi_chat_message msgs[2];
+        size_t n = 0u;
+        if (system_prompt && system_prompt[0] != '\0') {
+            msgs[n].role = "system";
+            msgs[n].content = system_prompt;
+            n++;
+        }
+        msgs[n].role = "user";
+        msgs[n].content = user_prompt ? user_prompt : "";
+        n++;
+        return hbi_chat_format(id, msgs, n, true, out, cap, out_len);
+    }
+
+    if (!out && cap > 0u) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "chat_format_turn: NULL out with cap > 0");
+    }
+    if (!out && cap == 0u && !out_len) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "chat_format_turn: NULL out and out_len");
+    }
+
+    ct_writer w = {.out = out, .cap = cap, .pos = 0u, .overflow = false};
+    const char *u = user_prompt ? user_prompt : "";
+
+    switch (id) {
+    case HBI_CHAT_TEMPLATE_RAW:
+        ct_write_str(&w, u);
+        break;
+    case HBI_CHAT_TEMPLATE_CHATML:
+        ct_write_str(&w, "<|im_start|>user\n");
+        ct_write_str(&w, u);
+        ct_write_str(&w, "<|im_end|>\n<|im_start|>assistant\n");
+        break;
+    case HBI_CHAT_TEMPLATE_LLAMA3: {
+        size_t ulen = 0u;
+        const char *tu = trim_view(u, &ulen);
+        ct_write_str(&w, "<|start_header_id|>user<|end_header_id|>\n\n");
+        ct_write_n(&w, tu, ulen);
+        ct_write_str(&w, "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n");
+        break;
+    }
+    case HBI_CHAT_TEMPLATE_LLAMA2: {
+        size_t ulen = 0u;
+        const char *tu = trim_view(u, &ulen);
+        ct_write_str(&w, "<s>[INST] ");
+        ct_write_n(&w, tu, ulen);
+        ct_write_str(&w, " [/INST]");
+        break;
+    }
+    case HBI_CHAT_TEMPLATE_ZEPHYR:
+        ct_write_str(&w, "<|user|>\n");
+        ct_write_str(&w, u);
+        ct_write_str(&w, "</s>\n<|assistant|>\n");
+        break;
+    case HBI_CHAT_TEMPLATE_GEMMA:
+        ct_write_str(&w, "<start_of_turn>user\n");
+        ct_write_str(&w, u);
+        ct_write_str(&w, "<end_of_turn>\n<start_of_turn>model\n");
+        break;
+    case HBI_CHAT_TEMPLATE_AUTO:
+    default:
+        return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
+                            "chat_format_turn: invalid/unresolved template id %d", (int)id);
+    }
+
+    if (out && cap > 0u) {
+        size_t nul_pos = (w.pos < cap) ? w.pos : (cap - 1u);
+        out[nul_pos] = '\0';
+        if (w.pos >= cap) {
+            w.overflow = true;
+        }
+    }
+    if (out_len) {
+        *out_len = w.pos;
+    }
+    if (out && w.overflow) {
+        return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
+                            "chat_format_turn: buffer capacity %zu too small (need %zu)", cap,
+                            w.pos + 1u);
+    }
+    return HBI_OK;
+}

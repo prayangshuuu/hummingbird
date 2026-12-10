@@ -682,3 +682,51 @@ hb_status hb_session_stats(const hb_session *s, hb_stats *out) {
     out->stop_reason = map_stop_reason(rs.stop_reason);
     return HB_OK;
 }
+
+hb_status hb_session_context_used(const hb_session *s, uint32_t *out_n_past,
+                                  uint32_t *out_ctx_len) {
+    if (!s || !s->rt) {
+        HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hb_session_context_used: NULL session");
+        return HB_ERR_INVALID_ARG;
+    }
+    return map_status(hbi_runtime_session_context_used(s->rt, out_n_past, out_ctx_len));
+}
+
+static hbi_status resolve_session_tpl(const hb_session *s, const char *chat_template,
+                                      hbi_chat_template_id *out_tpl) {
+    if (!s || !s->rt || !s->model) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "resolve_session_tpl: NULL session");
+    }
+    hbi_chat_template_id tpl = hbi_runtime_session_chat_template(s->rt);
+    if (chat_template && chat_template[0] != '\0') {
+        hbi_status st = hbi_chat_template_parse(chat_template, &tpl);
+        if (st != HBI_OK) {
+            return st;
+        }
+        if (tpl == HBI_CHAT_TEMPLATE_AUTO) {
+            tpl = s->model->chat_template;
+        }
+    }
+    *out_tpl = tpl;
+    return HBI_OK;
+}
+
+hb_status hb_chat_format_turn(const hb_session *s, const char *chat_template,
+                              const char *system_prompt, const char *user_prompt, int is_first_turn,
+                              char *out, size_t cap, size_t *out_len) {
+    hbi_chat_template_id tpl = HBI_CHAT_TEMPLATE_RAW;
+    hbi_status st = resolve_session_tpl(s, chat_template, &tpl);
+    if (st != HBI_OK) {
+        return map_status(st);
+    }
+    return map_status(hbi_chat_format_turn(tpl, system_prompt, user_prompt, is_first_turn != 0, out,
+                                           cap, out_len));
+}
+
+const char *hb_chat_format_turn_end(const hb_session *s, const char *chat_template) {
+    hbi_chat_template_id tpl = HBI_CHAT_TEMPLATE_RAW;
+    if (resolve_session_tpl(s, chat_template, &tpl) != HBI_OK) {
+        return "";
+    }
+    return hbi_chat_format_turn_end(tpl);
+}

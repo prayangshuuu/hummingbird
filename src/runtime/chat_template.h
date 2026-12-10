@@ -40,6 +40,17 @@ typedef struct hbi_chat_message {
 hbi_status hbi_chat_format(hbi_chat_template_id id, const hbi_chat_message *msgs, size_t n,
                            bool add_generation_prompt, char *out, size_t cap, size_t *out_len);
 
+/* Format a single incremental chat turn for KV-reusing multi-turn chat:
+ *   - is_first_turn=true: formats optional system_prompt + user_prompt + gen prompt.
+ *   - is_first_turn=false: formats ONLY user_prompt + gen prompt (no BOS, no system). */
+hbi_status hbi_chat_format_turn(hbi_chat_template_id id, const char *system_prompt,
+                                const char *user_prompt, bool is_first_turn, char *out, size_t cap,
+                                size_t *out_len);
+
+/* Assistant end-of-turn suffix required after generated assistant text before the
+ * next user turn (e.g. "<|im_end|>\n", "<|eot_id|>", " </s>", "</s>\n", "<end_of_turn>\n"). */
+const char *hbi_chat_format_turn_end(hbi_chat_template_id id);
+
 /* Stable lowercase name ("raw", "chatml", "llama3", "llama2", "zephyr", "gemma"). */
 const char *hbi_chat_template_name(hbi_chat_template_id id);
 

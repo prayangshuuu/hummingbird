@@ -180,6 +180,17 @@ hb_status hb_session_cancel(hb_session *s);
 /* Performance and stop-reason statistics from the most recent generate/chat. */
 hb_status hb_session_stats(const hb_session *s, hb_stats *out);
 
+/* Query current KV cache cursor (`n_past`) and maximum context length (`ctx_len`). */
+hb_status hb_session_context_used(const hb_session *s, uint32_t *out_n_past, uint32_t *out_ctx_len);
+
+/* Format one incremental turn for KV-reusing chat (`chat_template` NULL = session default). */
+hb_status hb_chat_format_turn(const hb_session *s, const char *chat_template,
+                              const char *system_prompt, const char *user_prompt, int is_first_turn,
+                              char *out, size_t cap, size_t *out_len);
+
+/* Return static end-of-turn suffix for `s` (or `chat_template` override). */
+const char *hb_chat_format_turn_end(const hb_session *s, const char *chat_template);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

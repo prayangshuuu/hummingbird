@@ -97,6 +97,7 @@ static void print_run_usage(FILE *out) {
                  "  -t, --threads N          worker threads (0 = auto)\n"
                  "  -c, --ctx N              context length override\n"
                  "      --chat               wrap prompt with auto-detected chat template\n"
+                 "      --chat-template NAME override chat template (chatml/llama3/...)\n"
                  "      --system TEXT        system prompt (implies --chat)\n"
                  "      --raw                disable chat template\n"
                  "      --no-stats           suppress timing summary on stderr\n"
@@ -132,7 +133,7 @@ int hb_cmd_run(int argc, char **argv) {
     if (hb_cli_parse_run_args(argc, argv, &opts) != 0) {
         return 1;
     }
-    if (opts.help) {
+    if (opts.common.help) {
         print_run_usage(stdout);
         return 0;
     }
@@ -159,8 +160,8 @@ int hb_cmd_run(int argc, char **argv) {
 
     hb_model_params mp;
     hb_model_params_default(&mp);
-    mp.path = opts.model_path;
-    mp.n_threads = opts.threads;
+    mp.path = opts.common.model_path;
+    mp.n_threads = opts.common.threads;
 
     hb_model *model = NULL;
     hb_status st = hb_model_load(&mp, &model);
@@ -172,7 +173,7 @@ int hb_cmd_run(int argc, char **argv) {
     }
     double load_ms = elapsed_ms_since(&t_load0);
 
-    if (opts.verbose) {
+    if (opts.common.verbose) {
         hb_model_info info;
         memset(&info, 0, sizeof(info));
         info.struct_size = (uint32_t)sizeof(info);
@@ -187,7 +188,7 @@ int hb_cmd_run(int argc, char **argv) {
     }
 
     hb_session *session = NULL;
-    st = hb_session_create(model, opts.ctx_len, &session);
+    st = hb_session_create(model, opts.common.ctx_len, &session);
     if (st != HB_OK) {
         fprintf(stderr, "hb run: session create failed (%s): %s\n", hb_status_string(st),
                 hb_last_error_message());
@@ -198,27 +199,29 @@ int hb_cmd_run(int argc, char **argv) {
 
     hb_generate_params gp;
     hb_generate_params_default(&gp);
-    gp.max_new_tokens = opts.max_tokens;
-    gp.sampling.temperature = opts.temperature;
-    gp.sampling.top_k = opts.top_k;
-    gp.sampling.top_p = opts.top_p;
-    gp.sampling.min_p = opts.min_p;
-    gp.sampling.repetition_penalty = opts.repeat_penalty;
-    gp.sampling.seed = opts.seed;
-    if (opts.raw_mode) {
+    gp.max_new_tokens = opts.common.max_tokens;
+    gp.sampling.temperature = opts.common.temperature;
+    gp.sampling.top_k = opts.common.top_k;
+    gp.sampling.top_p = opts.common.top_p;
+    gp.sampling.min_p = opts.common.min_p;
+    gp.sampling.repetition_penalty = opts.common.repeat_penalty;
+    gp.sampling.seed = opts.common.seed;
+    if (opts.common.raw_mode) {
         gp.chat_template = "raw";
+    } else if (opts.common.chat_template) {
+        gp.chat_template = opts.common.chat_template;
     }
 
     atomic_store_explicit(&g_sigint_count, 0, memory_order_relaxed);
     void (*prev_sigint)(int) = signal(SIGINT, sigint_handler);
 
     run_stream_ctx stream_ctx = {.session = session, .saw_output = false};
-    if (opts.chat_mode || (opts.system_prompt && !opts.raw_mode)) {
+    if (opts.chat_mode || (opts.common.system_prompt && !opts.common.raw_mode)) {
         hb_chat_message msgs[2];
         size_t n_msgs = 0u;
-        if (opts.system_prompt) {
+        if (opts.common.system_prompt) {
             msgs[n_msgs].role = "system";
-            msgs[n_msgs].content = opts.system_prompt;
+            msgs[n_msgs].content = opts.common.system_prompt;
             n_msgs++;
         }
         msgs[n_msgs].role = "user";
@@ -244,7 +247,7 @@ int hb_cmd_run(int argc, char **argv) {
         return 3;
     }
 
-    if (!opts.no_stats) {
+    if (!opts.common.no_stats) {
         hb_stats stats;
         memset(&stats, 0, sizeof(stats));
         stats.struct_size = (uint32_t)sizeof(stats);
