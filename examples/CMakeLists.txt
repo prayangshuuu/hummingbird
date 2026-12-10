@@ -9,7 +9,14 @@ add_executable(example_version version.c)
 target_link_libraries(example_version PRIVATE hummingbird::hummingbird)
 hb_apply_common(example_version)
 
+add_executable(example_embed embed_generate.c)
+target_link_libraries(example_embed PRIVATE hummingbird::hummingbird)
+hb_apply_common(example_embed)
+
 if(HB_BUILD_TESTS)
     add_test(NAME example_version COMMAND example_version)
     set_tests_properties(example_version PROPERTIES LABELS integration)
+    add_test(NAME example_embed COMMAND example_embed tests/fixtures/tiny_llama
+             WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    set_tests_properties(example_embed PROPERTIES LABELS integration)
 endif()

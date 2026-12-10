@@ -174,33 +174,47 @@ int main(void) {
 #include <hummingbird/hummingbird.h>
 #include <stdio.h>
 
-static void on_token(const char *text, void *ud) {
-    (void)ud;
-    fputs(text, stdout);
+static int on_token(const char *text_utf8, size_t len, void *user) {
+    (void)user;
+    fwrite(text_utf8, 1u, len, stdout);
     fflush(stdout);
+    return 0;
 }
 
-int main(void) {
-    hbi_allocator      *alloc   = hbi_allocator_default();
-    hbi_load_session   *model   = NULL; /* load via hbi_model_load() */
-    hbi_model_adapter  *adapter = NULL; /* e.g. hbi_adapter_gpt_oss_register() */
-    hbi_tokenizer_manager *tok  = NULL; /* register a tokenizer first */
+int main(int argc, char **argv) {
+    const char *model_path = (argc > 1) ? argv[1] : "tests/fixtures/tiny_llama";
 
-    hbi_runtime_config cfg = {
-        .greedy         = true,
-        .max_new_tokens = 256,
-        .eos_token_id   = 2,
-    };
+    hb_model_params mp;
+    hb_model_params_default(&mp);
+    mp.path = model_path;
 
-    hbi_runtime_session *session = NULL;
-    hbi_runtime_session_create(model, adapter, tok, &cfg, alloc, &session);
+    hb_model *model = NULL;
+    hb_status st = hb_model_load(&mp, &model);
+    if (st != HB_OK) {
+        fprintf(stderr, "load failed: %s (%s)\n", hb_status_string(st), hb_last_error_message());
+        return 1;
+    }
 
-    /* Streams decoded text token-by-token into on_token() */
-    hbi_runtime_generate(session, "Explain KV caching in one paragraph:",
-                         on_token, NULL);
+    hb_session *session = NULL;
+    st = hb_session_create(model, 0u, &session);
+    if (st != HB_OK) {
+        fprintf(stderr, "session_create failed: %s\n", hb_last_error_message());
+        hb_model_free(model);
+        return 1;
+    }
 
-    hbi_runtime_session_destroy(session);
-    return 0;
+    hb_generate_params gp;
+    hb_generate_params_default(&gp);
+    gp.max_new_tokens = 128u;
+    gp.sampling.temperature = 0.0f;
+
+    /* Streams decoded UTF-8 text token-by-token into on_token() */
+    st = hb_generate(session, "Explain KV caching in one paragraph:", &gp, on_token, NULL);
+    printf("\n");
+
+    hb_session_free(session);
+    hb_model_free(model);
+    return (st == HB_OK) ? 0 : 1;
 }
 ```
 

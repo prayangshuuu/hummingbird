@@ -12,7 +12,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(Hummingbird
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "General-purpose inference runtime for large open-source LLMs"
     HOMEPAGE_URL "https://github.com/your-org/hummingbird"
     LANGUAGES C)
@@ -103,6 +103,11 @@ add_subdirectory(src)
 # ── Optional trees ───────────────────────────────────────────────────────────
 if(HB_BACKEND_CPU OR HB_BACKEND_CUDA OR HB_BACKEND_METAL)
     add_subdirectory(backends)
+endif()
+
+if(HB_BACKEND_CPU)
+    target_link_libraries(hummingbird PRIVATE hb_backend_cpu)
+    target_compile_definitions(hummingbird PRIVATE HB_HAS_BACKEND_CPU=1)
 endif()
 
 if(HB_BUILD_FRONTENDS)

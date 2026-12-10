@@ -1,50 +1,181 @@
-/* test_public_abi.c — integration smoke test for the stable public ABI.
+/* test_public_abi.c — integration test for the stable public C ABI.
  *
- * Links libhummingbird through the installed public header exactly as an
- * external embedder would, and asserts the version/status surface behaves.
- * This is not a unit test of any single module — it proves the aggregate
- * library links and its public entry points are callable. */
+ * Links ONLY libhummingbird through <hummingbird/hummingbird.h> and verifies:
+ *   1. Version, ABI revision, status strings, and thread-local error messages.
+ *   2. Parameter struct_size validation.
+ *   3. Loading tests/fixtures/tiny_llama, inspecting hb_model_info, creating a
+ *      session, and generating greedy tokens matching the oracle expected.json.
+ *   4. Callback early cancellation, hb_session_reset, hb_session_stats, and
+ *      hb_chat / hb_generate byte-fallback paths.
+ */
 #include <hummingbird/hummingbird.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-int main(void) {
-    /* Packed version matches the compile-time macro the caller built against. */
-    if (hb_version() != HB_VERSION) {
-        fprintf(stderr, "version mismatch: runtime %d vs header %d\n", hb_version(), HB_VERSION);
-        return 1;
-    }
+#define CHECK_TRUE(cond)                                                                           \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond);                     \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
 
-    /* Version string is present, non-empty, matches macros, and is not "0.0.0". */
-    const char *vs = hb_version_string();
-    if (vs == NULL || strlen(vs) == 0) {
-        fprintf(stderr, "empty version string\n");
+#define CHECK_HB_OK(expr)                                                                          \
+    do {                                                                                           \
+        hb_status _st = (expr);                                                                    \
+        if (_st != HB_OK) {                                                                        \
+            fprintf(stderr, "FAIL at %s:%d (%s): %s (%s)\n", __FILE__, __LINE__, #expr,            \
+                    hb_status_string(_st), hb_last_error_message());                               \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+typedef struct id_collector {
+    uint32_t ids[64];
+    uint32_t count;
+    uint32_t stop_after;
+} id_collector;
+
+static int collect_id_cb(const char *text, size_t len, void *user) {
+    (void)len;
+    id_collector *c = (id_collector *)user;
+    if (!c || !text) {
+        return 0;
+    }
+    unsigned int val = 0;
+    if (sscanf(text, "<%u>", &val) == 1 && c->count < 64u) {
+        c->ids[c->count++] = (uint32_t)val;
+    }
+    if (c->stop_after > 0u && c->count >= c->stop_after) {
         return 1;
     }
+    return 0;
+}
+
+static int noop_cb(const char *text, size_t len, void *user) {
+    (void)text;
+    (void)len;
+    (void)user;
+    return 0;
+}
+
+int main(void) {
+    /* 1. Version / ABI / status / error message */
+    CHECK_TRUE(hb_version() == HB_VERSION);
+    CHECK_TRUE(HB_ABI_VERSION >= 2);
+    const char *vs = hb_version_string();
+    CHECK_TRUE(vs != NULL && strlen(vs) > 0u);
     char expected_vs[64];
     snprintf(expected_vs, sizeof(expected_vs), "%d.%d.%d", HB_VERSION_MAJOR, HB_VERSION_MINOR,
              HB_VERSION_PATCH);
-    if (strcmp(vs, expected_vs) != 0) {
-        fprintf(stderr, "version string mismatch: runtime '%s' vs expected '%s'\n", vs,
-                expected_vs);
-        return 1;
-    }
-    if (strcmp(vs, "0.0.0") == 0) {
-        fprintf(stderr, "version string is still placeholder '0.0.0'\n");
-        return 1;
+    CHECK_TRUE(strcmp(vs, expected_vs) == 0);
+    CHECK_TRUE(strcmp(hb_status_string(HB_OK), "HB_OK") == 0);
+    CHECK_TRUE(strcmp(hb_status_string(HB_ERR_STATE), "HB_ERR_STATE") == 0);
+    CHECK_TRUE(hb_last_error_message() != NULL);
+
+    /* 2. Invalid struct_size & missing path set thread-local error message */
+    hb_model_params bad_mp;
+    memset(&bad_mp, 0, sizeof(bad_mp));
+    hb_model *bad_m = NULL;
+    CHECK_TRUE(hb_model_load(&bad_mp, &bad_m) == HB_ERR_INVALID_ARG);
+    CHECK_TRUE(bad_m == NULL);
+    CHECK_TRUE(strlen(hb_last_error_message()) > 0u);
+
+    /* 3. Load tests/fixtures/tiny_llama via public ABI */
+    hb_model_params mp;
+    hb_model_params_default(&mp);
+    mp.path = "tests/fixtures/tiny_llama";
+
+    hb_model *m = NULL;
+    CHECK_HB_OK(hb_model_load(&mp, &m));
+    CHECK_TRUE(m != NULL);
+    CHECK_TRUE(hb_model_has_tokenizer(m) == 0);
+
+    hb_model_info info;
+    memset(&info, 0, sizeof(info));
+    info.struct_size = (uint32_t)sizeof(info);
+    CHECK_HB_OK(hb_model_get_info(m, &info));
+    CHECK_TRUE(strcmp(info.architecture, "llama") == 0);
+    CHECK_TRUE(info.vocab_size == 256u);
+    CHECK_TRUE(info.n_layers == 2u);
+    CHECK_TRUE(info.hidden_size == 64u);
+    CHECK_TRUE(info.ctx_len == 128u);
+    CHECK_TRUE(info.n_params > 0u);
+
+    hb_session *s = NULL;
+    CHECK_HB_OK(hb_session_create(m, 0u, &s));
+    CHECK_TRUE(s != NULL);
+
+    /* 4. Oracle greedy verification against tests/fixtures/tiny_llama/expected.json */
+    static const uint32_t in0[1] = {1u};
+    static const uint32_t exp0[16] = {153, 73,  100, 125, 131, 118, 131, 118,
+                                      131, 118, 131, 118, 131, 118, 131, 118};
+    static const uint32_t in1[5] = {1u, 42u, 7u, 128u, 19u};
+    static const uint32_t exp1[16] = {117, 72,  173, 206, 211, 223, 95,  195,
+                                      184, 165, 42,  248, 204, 144, 249, 190};
+    static const uint32_t in2[12] = {1u, 3u, 17u, 64u, 99u, 200u, 5u, 88u, 12u, 255u, 0u, 73u};
+    static const uint32_t exp2[16] = {167, 188, 100, 125, 131, 118, 131, 118,
+                                      131, 118, 131, 118, 131, 118, 131, 118};
+
+    struct {
+        const uint32_t *in_ids;
+        uint32_t n_in;
+        const uint32_t *exp_ids;
+    } oracle_cases[3] = {
+        {in0, 1u, exp0},
+        {in1, 5u, exp1},
+        {in2, 12u, exp2},
+    };
+
+    hb_generate_params gp;
+    hb_generate_params_default(&gp);
+    gp.max_new_tokens = 16u;
+    gp.sampling.temperature = 0.0f;
+
+    for (size_t c = 0u; c < 3u; c++) {
+        id_collector col;
+        memset(&col, 0, sizeof(col));
+        CHECK_HB_OK(hb_generate_tokens(s, oracle_cases[c].in_ids, oracle_cases[c].n_in, &gp,
+                                       collect_id_cb, &col));
+        CHECK_TRUE(col.count == 16u);
+        for (uint32_t i = 0u; i < 16u; i++) {
+            CHECK_TRUE(col.ids[i] == oracle_cases[c].exp_ids[i]);
+        }
+
+        hb_stats st;
+        memset(&st, 0, sizeof(st));
+        st.struct_size = (uint32_t)sizeof(st);
+        CHECK_HB_OK(hb_session_stats(s, &st));
+        CHECK_TRUE(st.prefill_tokens == oracle_cases[c].n_in);
+        CHECK_TRUE(st.generated_tokens == 16u);
+        CHECK_TRUE(st.stop_reason == HB_STOP_LENGTH);
     }
 
-    /* Status strings are stable and never NULL. */
-    if (strcmp(hb_status_string(HB_OK), "HB_OK") != 0) {
-        fprintf(stderr, "bad status string for HB_OK: %s\n", hb_status_string(HB_OK));
-        return 1;
-    }
-    if (hb_status_string(HB_ERR_NOT_IMPLEMENTED) == NULL) {
-        fprintf(stderr, "NULL status string\n");
-        return 1;
-    }
+    /* 5. Callback nonzero return stops early cleanly and session remains usable. */
+    id_collector early;
+    memset(&early, 0, sizeof(early));
+    early.stop_after = 4u;
+    CHECK_HB_OK(hb_generate_tokens(s, in0, 1u, &gp, collect_id_cb, &early));
+    CHECK_TRUE(early.count == 4u);
+    hb_stats st_early;
+    memset(&st_early, 0, sizeof(st_early));
+    st_early.struct_size = (uint32_t)sizeof(st_early);
+    CHECK_HB_OK(hb_session_stats(s, &st_early));
+    CHECK_TRUE(st_early.stop_reason == HB_STOP_CANCELLED);
 
-    printf("[ok] public ABI: libhummingbird %s (v%d)\n", vs, hb_version());
+    /* 6. hb_generate and hb_chat smoke check + reset. */
+    CHECK_HB_OK(hb_session_reset(s));
+    gp.max_new_tokens = 2u;
+    CHECK_HB_OK(hb_generate(s, "hi", &gp, noop_cb, NULL));
+
+    hb_chat_message msg = {"user", "hi"};
+    gp.chat_template = "chatml";
+    CHECK_HB_OK(hb_chat(s, &msg, 1u, &gp, noop_cb, NULL));
+
+    hb_session_free(s);
+    hb_model_free(m);
+    printf("[ok] public ABI: libhummingbird %s (ABI %d, v%d)\n", vs, HB_ABI_VERSION, hb_version());
     return 0;
 }

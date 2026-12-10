@@ -402,3 +402,55 @@ hbi_status hbi_runtime_session_stats(const hbi_runtime_session *s, hbi_runtime_s
     *out = s->stats;
     return HBI_OK;
 }
+
+void hbi_session_clear_cancel(hbi_runtime_session *s) {
+    if (s) {
+        atomic_store_explicit(&s->cancel_flag, false, memory_order_release);
+    }
+}
+
+hbi_status hbi_runtime_session_set_ctx_len(hbi_runtime_session *s, uint32_t ctx_len) {
+    if (!s) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "session_set_ctx_len: NULL session");
+    }
+    if (ctx_len == 0u) {
+        return HBI_OK;
+    }
+    if (s->descriptor.max_seq_length > 0u && ctx_len > s->descriptor.max_seq_length) {
+        return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
+                            "requested ctx_len %u exceeds model max_seq_length %u", ctx_len,
+                            s->descriptor.max_seq_length);
+    }
+    s->descriptor.max_seq_length = ctx_len;
+    return HBI_OK;
+}
+
+hbi_status hbi_runtime_session_configure_generate(hbi_runtime_session *s, uint32_t max_new_tokens,
+                                                  bool keep_context,
+                                                  const hbi_sampler_config *sampler_cfg,
+                                                  hbi_chat_template_id chat_template) {
+    if (!s) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "session_configure_generate: NULL session");
+    }
+    s->config.max_new_tokens = max_new_tokens > 0u ? max_new_tokens : 128u;
+    s->config.keep_context = keep_context;
+    if (chat_template != HBI_CHAT_TEMPLATE_AUTO) {
+        s->chat_template = chat_template;
+    }
+    if (sampler_cfg) {
+        bool changed = memcmp(&s->config.sampler_config, sampler_cfg, sizeof(*sampler_cfg)) != 0;
+        s->config.sampler_config = *sampler_cfg;
+        s->config.greedy = (sampler_cfg->temperature <= 0.0f);
+        if (changed && s->logits_vocab > 0u) {
+            hbi_sampler *next_sampler = NULL;
+            hbi_status st =
+                hbi_sampler_create(sampler_cfg, s->logits_vocab, s->allocator, &next_sampler);
+            if (st != HBI_OK) {
+                return st;
+            }
+            hbi_sampler_destroy(s->sampler);
+            s->sampler = next_sampler;
+        }
+    }
+    return HBI_OK;
+}
