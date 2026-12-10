@@ -8,12 +8,16 @@
 #include "kv/kv_internal.h"
 #include "memory/memory.h"
 #include "model/model.h"
+#include "platform/platform.h"
+#include "runtime/chat_template.h"
 #include "runtime/generate.h"
 #include "runtime/pipeline.h"
 #include "runtime/runtime.h"
 #include "runtime/runtime_internal.h"
 #include "runtime/sampler.h"
 #include "runtime/session.h"
+#include "tokenizer/tokenizer_hf.h"
+#include "json/json.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -549,6 +553,289 @@ static void test_sampler_suite(void) {
     hbi_sampler_destroy(s_rep);
 }
 
+static void test_chat_templates_golden_and_detect(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+
+    /* 1. Golden strings from tests/fixtures/chat_templates/expected.json */
+    hbi_file_map *map = NULL;
+    HBI_CHECK_EQ_INT(hbi_file_map_open(&map, "tests/fixtures/chat_templates/expected.json"),
+                     HBI_OK);
+    hbi_json_value *root = NULL;
+    HBI_CHECK_EQ_INT(hbi_json_parse((const char *)hbi_file_map_data(map),
+                                    (size_t)hbi_file_map_size(map), alloc, &root),
+                     HBI_OK);
+    hbi_file_map_close(map);
+
+    const hbi_json_value *cases = hbi_json_object_get(root, "cases");
+    HBI_CHECK(hbi_json_is_array(cases));
+    size_t n_cases = hbi_json_array_count(cases);
+    HBI_CHECK_EQ_INT((int)n_cases, 18);
+
+    char buf[4096];
+    for (size_t i = 0; i < n_cases; i++) {
+        const hbi_json_value *c = hbi_json_array_at(cases, i);
+        const char *tpl_name = hbi_json_as_string(hbi_json_object_get(c, "template"));
+        bool add_gen = hbi_json_as_bool(hbi_json_object_get(c, "add_generation_prompt"));
+        const char *expected = hbi_json_as_string(hbi_json_object_get(c, "expected"));
+        const hbi_json_value *jmsgs = hbi_json_object_get(c, "messages");
+        HBI_CHECK(tpl_name != NULL && expected != NULL && hbi_json_is_array(jmsgs));
+
+        hbi_chat_template_id tid = HBI_CHAT_TEMPLATE_AUTO;
+        HBI_CHECK_EQ_INT(hbi_chat_template_parse(tpl_name, &tid), HBI_OK);
+        HBI_CHECK_STR_EQ(hbi_chat_template_name(tid), tpl_name);
+
+        size_t nm = hbi_json_array_count(jmsgs);
+        HBI_CHECK(nm <= 8u);
+        hbi_chat_message msgs[8];
+        for (size_t m = 0; m < nm; m++) {
+            const hbi_json_value *jm = hbi_json_array_at(jmsgs, m);
+            msgs[m].role = hbi_json_as_string(hbi_json_object_get(jm, "role"));
+            msgs[m].content = hbi_json_as_string(hbi_json_object_get(jm, "content"));
+        }
+
+        size_t need = 0u;
+        HBI_CHECK_EQ_INT(hbi_chat_format(tid, msgs, nm, add_gen, NULL, 0u, &need), HBI_OK);
+        HBI_CHECK_EQ_INT((int)need, (int)strlen(expected));
+
+        size_t out_len = 0u;
+        HBI_CHECK_EQ_INT(hbi_chat_format(tid, msgs, nm, add_gen, buf, sizeof(buf), &out_len),
+                         HBI_OK);
+        HBI_CHECK_EQ_INT((int)out_len, (int)need);
+        HBI_CHECK_STR_EQ(buf, expected);
+    }
+    hbi_json_free(root, alloc);
+
+    /* Size overflow check */
+    hbi_chat_message one = {.role = "user", .content = "hello"};
+    size_t out_len = 0u;
+    char tiny[4];
+    HBI_CHECK_EQ_INT(
+        hbi_chat_format(HBI_CHAT_TEMPLATE_CHATML, &one, 1u, true, tiny, sizeof(tiny), &out_len),
+        HBI_ERR_INVALID_ARG);
+    HBI_CHECK(out_len > sizeof(tiny));
+
+    /* 2. Auto-detection checks */
+    HBI_CHECK_EQ_INT(hbi_chat_template_detect("{% if x %}<|im_start|>user{% endif %}", "llama"),
+                     HBI_CHAT_TEMPLATE_CHATML);
+    HBI_CHECK_EQ_INT(hbi_chat_template_detect("<|begin_of_text|><|start_header_id|>user", "llama"),
+                     HBI_CHAT_TEMPLATE_LLAMA3);
+    HBI_CHECK_EQ_INT(hbi_chat_template_detect("<s>[INST] <<SYS>>", "llama"),
+                     HBI_CHAT_TEMPLATE_LLAMA2);
+    HBI_CHECK_EQ_INT(hbi_chat_template_detect("{% if m.role == 'user' %}<|user|>", "llama"),
+                     HBI_CHAT_TEMPLATE_ZEPHYR);
+    HBI_CHECK_EQ_INT(hbi_chat_template_detect("<start_of_turn>user\n", "gemma2"),
+                     HBI_CHAT_TEMPLATE_GEMMA);
+    /* Architecture fallback & unknown -> RAW */
+    HBI_CHECK_EQ_INT(hbi_chat_template_detect(NULL, "qwen2"), HBI_CHAT_TEMPLATE_CHATML);
+    HBI_CHECK_EQ_INT(hbi_chat_template_detect(NULL, "gemma"), HBI_CHAT_TEMPLATE_GEMMA);
+    HBI_CHECK_EQ_INT(hbi_chat_template_detect(NULL, "mistral"), HBI_CHAT_TEMPLATE_LLAMA2);
+    HBI_CHECK_EQ_INT(hbi_chat_template_detect("custom unknown jinja", "unknown_arch"),
+                     HBI_CHAT_TEMPLATE_RAW);
+    HBI_CHECK(hbi_chat_template_has_bos(HBI_CHAT_TEMPLATE_LLAMA3));
+    HBI_CHECK(hbi_chat_template_has_bos(HBI_CHAT_TEMPLATE_LLAMA2));
+    HBI_CHECK(!hbi_chat_template_has_bos(HBI_CHAT_TEMPLATE_CHATML));
+}
+
+static void test_chat_stop_tokens_union_and_bos_guard(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_format_handler_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_format_safetensors_register(), HBI_OK);
+    hbi_adapter_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_register(), HBI_OK);
+
+    /* Load tiny_llama (vocab_size=256, config eos_token_id=2) */
+    hbi_load_options opts = {.model_path = "tests/fixtures/tiny_llama",
+                             .format_hint = HBI_MODEL_FORMAT_UNKNOWN};
+    hbi_load_session *model = NULL;
+    HBI_CHECK_EQ_INT(hbi_model_load(&opts, alloc, &model), HBI_OK);
+    const hbi_model_adapter *adapter = NULL;
+    HBI_CHECK_EQ_INT(hbi_adapter_resolve(model, &adapter), HBI_OK);
+
+    /* Write a tiny byte-level tokenizer.json + tokenizer_config.json with Llama-3 chat_template,
+     * BOS="<|begin_of_text|>" (id 256, add_bos=true), and stop "<|eot_id|>" (id 257). */
+    const char *tok_dir = HB_TEST_TMP_DIR "/chat_tok_dir";
+    HBI_CHECK_EQ_INT(hbi_dir_create(tok_dir), HBI_OK);
+    char tj[256], tc[256];
+    snprintf(tj, sizeof(tj), "%s/tokenizer.json", tok_dir);
+    snprintf(tc, sizeof(tc), "%s/tokenizer_config.json", tok_dir);
+
+    FILE *fj = fopen(tj, "wb");
+    HBI_CHECK(fj != NULL);
+    fputs("{\"added_tokens\":["
+          "{\"id\":256,\"content\":\"<|begin_of_text|>\",\"special\":true,\"lstrip\":false,"
+          "\"rstrip\":false,\"normalized\":false,\"single_word\":false},"
+          "{\"id\":257,\"content\":\"<|eot_id|>\",\"special\":true,\"lstrip\":false,"
+          "\"rstrip\":false,\"normalized\":false,\"single_word\":false},"
+          "{\"id\":258,\"content\":\"<|start_header_id|>\",\"special\":true,\"lstrip\":false,"
+          "\"rstrip\":false,\"normalized\":false,\"single_word\":false},"
+          "{\"id\":259,\"content\":\"<|end_header_id|>\",\"special\":true,\"lstrip\":false,"
+          "\"rstrip\":false,\"normalized\":false,\"single_word\":false}"
+          "],\"normalizer\":null,"
+          "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,"
+          "\"trim_offsets\":true,\"use_regex\":false},"
+          "\"post_processor\":{\"type\":\"TemplateProcessing\","
+          "\"single\":[{\"SpecialToken\":{\"id\":\"<|begin_of_text|>\",\"type_id\":0}},"
+          "{\"Sequence\":{\"id\":\"A\",\"type_id_ref\":0}}],"
+          "\"special_tokens\":{\"<|begin_of_text|>\":{\"id\":\"<|begin_of_text|>\","
+          "\"ids\":[256],\"tokens\":[\"<|begin_of_text|>\"]}}},"
+          "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,"
+          "\"trim_offsets\":true,\"use_regex\":false},"
+          "\"model\":{\"type\":\"BPE\",\"vocab\":{",
+          fj);
+    for (int b = 0; b < 256; b++) {
+        uint16_t cp = 0;
+        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)) {
+            cp = (uint16_t)b;
+        } else {
+            int n = 0;
+            for (int k = 0; k < b; k++) {
+                if (!((k >= 33 && k <= 126) || (k >= 161 && k <= 172) || (k >= 174 && k <= 255))) {
+                    n++;
+                }
+            }
+            cp = (uint16_t)(256 + n);
+        }
+        char sym[8];
+        if (cp == '"') {
+            snprintf(sym, sizeof(sym), "\\\"");
+        } else if (cp == '\\') {
+            snprintf(sym, sizeof(sym), "\\\\");
+        } else if (cp <= 0x7Fu) {
+            sym[0] = (char)cp;
+            sym[1] = '\0';
+        } else {
+            sym[0] = (char)(0xC0u | (cp >> 6u));
+            sym[1] = (char)(0x80u | (cp & 0x3Fu));
+            sym[2] = '\0';
+        }
+        fprintf(fj, "%s\"%s\":%d", b > 0 ? "," : "", sym, b);
+    }
+    fputs("},\"merges\":[]}}", fj);
+    fclose(fj);
+
+    FILE *fc = fopen(tc, "wb");
+    HBI_CHECK(fc != NULL);
+    fputs("{\"bos_token\":\"<|begin_of_text|>\",\"eos_token\":\"<|eot_id|>\","
+          "\"add_bos_token\":true,"
+          "\"chat_template\":\"<|begin_of_text|><|start_header_id|>{{role}}<|end_header_id|>\"}",
+          fc);
+    fclose(fc);
+
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tok_dir, alloc, &spec), HBI_OK);
+    hbi_tokenizer_manager *mgr = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(spec, alloc, &mgr), HBI_OK);
+
+    /* Session auto-detects LLAMA3 and populates EOS union: {2 (config), 257 (<|eot_id|>)}. */
+    hbi_runtime_config cfg = {.max_new_tokens = 2, .greedy = true};
+    hbi_runtime_session *s = NULL;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, mgr, &cfg, alloc, &s), HBI_OK);
+    HBI_CHECK_EQ_INT((int)s->chat_template, (int)HBI_CHAT_TEMPLATE_LLAMA3);
+    HBI_CHECK_EQ_INT((int)s->eos_count, 2);
+    HBI_CHECK_EQ_INT((int)s->eos_list[0], 2);
+    HBI_CHECK_EQ_INT((int)s->eos_list[1], 257);
+
+    /* Verify BOS is not double-added by hbi_runtime_generate_chat or when prompt already has BOS.
+     */
+    hbi_token_sequence *seq_plain = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq_plain, alloc), HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_manager_encode_with_options(mgr, "Hi", 2u, true, true, seq_plain), HBI_OK);
+    /* seq_plain = [256, 'H', 'i'] -> 3 tokens */
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq_plain), 3);
+
+    /* Calling hbi_runtime_generate on "<|begin_of_text|>Hi" (token IDs must stay < 256 for
+     * tiny_llama weights, so test the BOS-prefix encoding directly and generate_chat). */
+    hbi_token_sequence *seq_chat = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq_chat, alloc), HBI_OK);
+    hbi_chat_message m = {.role = "user", .content = "Hi"};
+    char formatted[256];
+    size_t flen = 0u;
+    HBI_CHECK_EQ_INT(hbi_chat_format(HBI_CHAT_TEMPLATE_LLAMA3, &m, 1u, true, formatted,
+                                     sizeof(formatted), &flen),
+                     HBI_OK);
+    bool add_sp = !hbi_chat_template_has_bos(HBI_CHAT_TEMPLATE_LLAMA3);
+    HBI_CHECK(!add_sp);
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_manager_encode_with_options(mgr, formatted, flen, add_sp, true, seq_chat),
+        HBI_OK);
+    /* First token is BOS=256, second token is <|start_header_id|>=258 (NOT 256 twice!). */
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_get(seq_chat, 0), 256);
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_get(seq_chat, 1), 258);
+
+    /* Test generate_chat end-to-end with a ByteLevel tokenizer whose IDs are all < 256. */
+    const char *tok_run_dir = HB_TEST_TMP_DIR "/chat_tok_run";
+    HBI_CHECK_EQ_INT(hbi_dir_create(tok_run_dir), HBI_OK);
+    char tj2[256];
+    snprintf(tj2, sizeof(tj2), "%s/tokenizer.json", tok_run_dir);
+    FILE *fj2 = fopen(tj2, "wb");
+    HBI_CHECK(fj2 != NULL);
+    fputs("{\"added_tokens\":[],\"normalizer\":null,"
+          "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,"
+          "\"trim_offsets\":true,\"use_regex\":false},"
+          "\"post_processor\":null,"
+          "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,"
+          "\"trim_offsets\":true,\"use_regex\":false},"
+          "\"model\":{\"type\":\"BPE\",\"vocab\":{",
+          fj2);
+    for (int b = 0; b < 256; b++) {
+        uint16_t cp = 0;
+        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)) {
+            cp = (uint16_t)b;
+        } else {
+            int n = 0;
+            for (int k = 0; k < b; k++) {
+                if (!((k >= 33 && k <= 126) || (k >= 161 && k <= 172) || (k >= 174 && k <= 255))) {
+                    n++;
+                }
+            }
+            cp = (uint16_t)(256 + n);
+        }
+        char sym[8];
+        if (cp == '"') {
+            snprintf(sym, sizeof(sym), "\\\"");
+        } else if (cp == '\\') {
+            snprintf(sym, sizeof(sym), "\\\\");
+        } else if (cp <= 0x7Fu) {
+            sym[0] = (char)cp;
+            sym[1] = '\0';
+        } else {
+            sym[0] = (char)(0xC0u | (cp >> 6u));
+            sym[1] = (char)(0x80u | (cp & 0x3Fu));
+            sym[2] = '\0';
+        }
+        fprintf(fj2, "%s\"%s\":%d", b > 0 ? "," : "", sym, b);
+    }
+    fputs("},\"merges\":[]}}", fj2);
+    fclose(fj2);
+
+    hbi_hf_tokenizer_spec *spec_run = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(tok_run_dir, alloc, &spec_run), HBI_OK);
+    hbi_tokenizer_manager *mgr_run = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(spec_run, alloc, &mgr_run), HBI_OK);
+
+    hbi_runtime_session_destroy(s);
+    s = NULL;
+    hbi_runtime_config cfg_chatml = {
+        .max_new_tokens = 2, .greedy = true, .chat_template = HBI_CHAT_TEMPLATE_CHATML};
+    HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, mgr_run, &cfg_chatml, alloc, &s),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_chat(s, &m, 1u, true, NULL, NULL), HBI_OK);
+    hbi_runtime_stats st_chat;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_stats(s, &st_chat), HBI_OK);
+    HBI_CHECK(st_chat.prefill_tokens > 0u);
+
+    hbi_tokenizer_manager_destroy(mgr_run);
+    hbi_hf_tokenizer_spec_destroy(spec_run);
+
+    hbi_token_sequence_destroy(seq_chat);
+    hbi_token_sequence_destroy(seq_plain);
+    hbi_runtime_session_destroy(s);
+    hbi_tokenizer_manager_destroy(mgr);
+    hbi_hf_tokenizer_spec_destroy(spec);
+    hbi_model_load_session_destroy(model);
+}
+
 int main(void) {
     HBI_TEST_BEGIN("runtime");
     HBI_CHECK_EQ_INT(hbi_runtime_selftest(), HBI_OK);
@@ -563,5 +850,7 @@ int main(void) {
     HBI_RUN(test_sampler_and_unsupported_adapter);
     HBI_RUN(test_runtime_generate_controls_tiny_llama);
     HBI_RUN(test_sampler_suite);
+    HBI_RUN(test_chat_templates_golden_and_detect);
+    HBI_RUN(test_chat_stop_tokens_union_and_bos_guard);
     return HBI_TEST_END();
 }

@@ -1302,3 +1302,14 @@ hbi_status hbi_tokenizer_hf_manager_create(const hbi_hf_tokenizer_spec *spec,
     *out_mgr = mgr;
     return HBI_OK;
 }
+
+const hbi_hf_tokenizer_spec *hbi_tokenizer_hf_from_manager(const hbi_tokenizer_manager *mgr) {
+    if (!mgr) {
+        return NULL;
+    }
+    const hbi_tokenizer *tok = hbi_tokenizer_manager_tokenizer(mgr);
+    if (!tok || tok == &k_hf_bpe_tokenizer || !tok->name || strcmp(tok->name, "hf_bpe") != 0) {
+        return NULL;
+    }
+    return ((const hbi_hf_tokenizer_vtable *)tok)->spec;
+}

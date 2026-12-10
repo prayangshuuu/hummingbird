@@ -181,6 +181,9 @@ hbi_status hbi_tokenizer_hf_manager_create(const hbi_hf_tokenizer_spec *spec,
                                            hbi_allocator *allocator,
                                            hbi_tokenizer_manager **out_mgr);
 
+/* Retrieve the borrowed hbi_hf_tokenizer_spec from an hf_bpe manager, or NULL. */
+const hbi_hf_tokenizer_spec *hbi_tokenizer_hf_from_manager(const hbi_tokenizer_manager *mgr);
+
 /* Optional bounded chunk cache for fast repeated chunk encoding. */
 hbi_status hbi_bpe_cache_create(hbi_allocator *allocator, hbi_hf_bpe_cache **out);
 void hbi_bpe_cache_destroy(hbi_hf_bpe_cache *cache);

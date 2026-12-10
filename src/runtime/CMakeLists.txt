@@ -1,5 +1,5 @@
 # hb_runtime — Orchestrator: owns the forward loop, sequences layers, drives the scheduler, produces logits.
-add_library(hb_runtime STATIC runtime.c executor.c generate.c pipeline.c sampler.c session.c)
+add_library(hb_runtime STATIC runtime.c chat_template.c executor.c generate.c pipeline.c sampler.c session.c)
 add_library(hummingbird::runtime ALIAS hb_runtime)
 
 target_include_directories(hb_runtime
@@ -15,6 +15,7 @@ hb_apply_common(hb_runtime)
 if(HB_BUILD_TESTS)
     add_executable(test_runtime runtime_test.c)
     target_link_libraries(test_runtime PRIVATE hb_runtime hb_test_support)
+    target_compile_definitions(test_runtime PRIVATE HB_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}")
     hb_apply_common(test_runtime)
     add_test(NAME runtime
              COMMAND test_runtime

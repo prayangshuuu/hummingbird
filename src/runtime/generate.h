@@ -15,6 +15,17 @@ extern "C" {
 hbi_status hbi_runtime_generate(hbi_runtime_session *s, const char *prompt,
                                 void (*on_text)(const char *text, void *ud), void *user_data);
 
+/* Run prefill + decode for `prompt` with explicit `add_special_tokens` control. */
+hbi_status hbi_runtime_generate_with_options(hbi_runtime_session *s, const char *prompt,
+                                             bool add_special_tokens,
+                                             void (*on_text)(const char *text, void *ud),
+                                             void *user_data);
+
+/* Format `msgs` with the session's chat template (avoiding double BOS) and generate. */
+hbi_status hbi_runtime_generate_chat(hbi_runtime_session *s, const hbi_chat_message *msgs,
+                                     size_t n_msgs, bool add_generation_prompt,
+                                     void (*on_text)(const char *text, void *ud), void *user_data);
+
 /* Run prefill + autoregressive decode directly over explicit token IDs. */
 hbi_status hbi_runtime_generate_tokens(
     hbi_runtime_session *s, const uint32_t *prompt_tokens, uint32_t n_prompt,

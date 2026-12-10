@@ -25,8 +25,10 @@
 #include "runtime/generate.h"
 
 #include "platform/platform.h"
+#include "runtime/chat_template.h"
 #include "runtime/runtime_internal.h"
 #include "runtime/sampler.h"
+#include "tokenizer/tokenizer_hf.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -222,13 +224,46 @@ hbi_status hbi_runtime_generate_tokens(
         ++s->n_past;
     }
 
+    if (s->tok_mgr && dec_state) {
+        size_t flush_len = 0u;
+        if (hbi_tokenizer_manager_decode_flush(s->tok_mgr, dec_state, text_buf, sizeof(text_buf),
+                                               &flush_len) == HBI_OK &&
+            flush_len > 0u && on_token) {
+            on_token(HBI_TOKEN_INVALID_ID, text_buf, user_data);
+        }
+    }
+
     s->stats.decode_time_ns = hbi_time_monotonic_ns() - t_dec0;
     hbi_decode_state_destroy(dec_state);
     return HBI_OK;
 }
 
-hbi_status hbi_runtime_generate(hbi_runtime_session *s, const char *prompt,
-                                void (*on_text)(const char *text, void *ud), void *user_data) {
+static bool prompt_already_has_bos(const hbi_runtime_session *s, const char *prompt) {
+    if (!prompt || prompt[0] == '\0') {
+        return false;
+    }
+    const hbi_hf_tokenizer_spec *spec = hbi_tokenizer_hf_from_manager(s->tok_mgr);
+    if (spec) {
+        const char *bos = NULL;
+        if (spec->post_has_bos && spec->post_bos_token) {
+            bos = spec->post_bos_token;
+        } else if (spec->cfg_add_bos_token && spec->cfg_bos_token) {
+            bos = spec->cfg_bos_token;
+        }
+        if (bos && bos[0] != '\0' && strncmp(prompt, bos, strlen(bos)) == 0) {
+            return true;
+        }
+    }
+    if (strncmp(prompt, "<|begin_of_text|>", 17u) == 0 || strncmp(prompt, "<s>", 3u) == 0) {
+        return true;
+    }
+    return false;
+}
+
+hbi_status hbi_runtime_generate_with_options(hbi_runtime_session *s, const char *prompt,
+                                             bool add_special_tokens,
+                                             void (*on_text)(const char *text, void *ud),
+                                             void *user_data) {
     hbi_status st = validate_generate_session(s);
     if (st != HBI_OK) {
         return st;
@@ -245,7 +280,8 @@ hbi_status hbi_runtime_generate(hbi_runtime_session *s, const char *prompt,
     }
 
     if (s->tok_mgr) {
-        st = hbi_tokenizer_manager_encode(s->tok_mgr, prompt, strlen(prompt), prompt_seq);
+        st = hbi_tokenizer_manager_encode_with_options(s->tok_mgr, prompt, strlen(prompt),
+                                                       add_special_tokens, true, prompt_seq);
         if (st != HBI_OK) {
             hbi_token_sequence_destroy(prompt_seq);
             return st;
@@ -273,5 +309,44 @@ hbi_status hbi_runtime_generate(hbi_runtime_session *s, const char *prompt,
     text_cb_bridge bridge = {.on_text = on_text, .ud = user_data};
     st = hbi_runtime_generate_tokens(s, ids, n_prompt, forward_text_cb, &bridge);
     hbi_token_sequence_destroy(prompt_seq);
+    return st;
+}
+
+hbi_status hbi_runtime_generate(hbi_runtime_session *s, const char *prompt,
+                                void (*on_text)(const char *text, void *ud), void *user_data) {
+    hbi_status st = validate_generate_session(s);
+    if (st != HBI_OK) {
+        return st;
+    }
+    bool add_special = !prompt_already_has_bos(s, prompt);
+    return hbi_runtime_generate_with_options(s, prompt, add_special, on_text, user_data);
+}
+
+hbi_status hbi_runtime_generate_chat(hbi_runtime_session *s, const hbi_chat_message *msgs,
+                                     size_t n_msgs, bool add_generation_prompt,
+                                     void (*on_text)(const char *text, void *ud), void *user_data) {
+    hbi_status st = validate_generate_session(s);
+    if (st != HBI_OK) {
+        return st;
+    }
+    size_t need = 0u;
+    st = hbi_chat_format(s->chat_template, msgs, n_msgs, add_generation_prompt, NULL, 0u, &need);
+    if (st != HBI_OK) {
+        return st;
+    }
+    char *formatted = (char *)hbi_alloc(s->allocator, need + 1u, 0, HBI_MEM_SCRATCH);
+    if (!formatted) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "generate_chat: format OOM");
+    }
+    st = hbi_chat_format(s->chat_template, msgs, n_msgs, add_generation_prompt, formatted,
+                         need + 1u, &need);
+    if (st != HBI_OK) {
+        hbi_free(s->allocator, formatted);
+        return st;
+    }
+    bool add_special =
+        !hbi_chat_template_has_bos(s->chat_template) && !prompt_already_has_bos(s, formatted);
+    st = hbi_runtime_generate_with_options(s, formatted, add_special, on_text, user_data);
+    hbi_free(s->allocator, formatted);
     return st;
 }

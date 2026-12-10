@@ -1,0 +1,341 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "template": "chatml",
+      "name": "single_user_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "expected": "<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n"
+    },
+    {
+      "template": "chatml",
+      "name": "multi_turn_sys_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are concise."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello!"
+        },
+        {
+          "role": "user",
+          "content": "2+2?"
+        }
+      ],
+      "expected": "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello!<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n"
+    },
+    {
+      "template": "chatml",
+      "name": "multi_turn_no_gen_prompt",
+      "add_generation_prompt": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief."
+        },
+        {
+          "role": "user",
+          "content": "Ping"
+        },
+        {
+          "role": "assistant",
+          "content": "Pong"
+        }
+      ],
+      "expected": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nPing<|im_end|>\n<|im_start|>assistant\nPong<|im_end|>\n"
+    },
+    {
+      "template": "llama3",
+      "name": "single_user_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "expected": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHello!<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    },
+    {
+      "template": "llama3",
+      "name": "multi_turn_sys_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are concise."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello!"
+        },
+        {
+          "role": "user",
+          "content": "2+2?"
+        }
+      ],
+      "expected": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nYou are concise.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nHello!<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n2+2?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    },
+    {
+      "template": "llama3",
+      "name": "multi_turn_no_gen_prompt",
+      "add_generation_prompt": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief."
+        },
+        {
+          "role": "user",
+          "content": "Ping"
+        },
+        {
+          "role": "assistant",
+          "content": "Pong"
+        }
+      ],
+      "expected": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nPing<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nPong<|eot_id|>"
+    },
+    {
+      "template": "llama2",
+      "name": "single_user_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "expected": "<s>[INST] Hello! [/INST]"
+    },
+    {
+      "template": "llama2",
+      "name": "multi_turn_sys_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are concise."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello!"
+        },
+        {
+          "role": "user",
+          "content": "2+2?"
+        }
+      ],
+      "expected": "<s>[INST] <<SYS>>\nYou are concise.\n<</SYS>>\n\nHi [/INST] Hello! </s><s>[INST] 2+2? [/INST]"
+    },
+    {
+      "template": "llama2",
+      "name": "multi_turn_no_gen_prompt",
+      "add_generation_prompt": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief."
+        },
+        {
+          "role": "user",
+          "content": "Ping"
+        },
+        {
+          "role": "assistant",
+          "content": "Pong"
+        }
+      ],
+      "expected": "<s>[INST] <<SYS>>\nBe brief.\n<</SYS>>\n\nPing [/INST] Pong </s>"
+    },
+    {
+      "template": "zephyr",
+      "name": "single_user_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "expected": "<|user|>\nHello!</s>\n<|assistant|>\n"
+    },
+    {
+      "template": "zephyr",
+      "name": "multi_turn_sys_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are concise."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello!"
+        },
+        {
+          "role": "user",
+          "content": "2+2?"
+        }
+      ],
+      "expected": "<|system|>\nYou are concise.</s>\n<|user|>\nHi</s>\n<|assistant|>\nHello!</s>\n<|user|>\n2+2?</s>\n<|assistant|>\n"
+    },
+    {
+      "template": "zephyr",
+      "name": "multi_turn_no_gen_prompt",
+      "add_generation_prompt": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief."
+        },
+        {
+          "role": "user",
+          "content": "Ping"
+        },
+        {
+          "role": "assistant",
+          "content": "Pong"
+        }
+      ],
+      "expected": "<|system|>\nBe brief.</s>\n<|user|>\nPing</s>\n<|assistant|>\nPong</s>\n"
+    },
+    {
+      "template": "gemma",
+      "name": "single_user_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "expected": "<start_of_turn>user\nHello!<end_of_turn>\n<start_of_turn>model\n"
+    },
+    {
+      "template": "gemma",
+      "name": "multi_turn_sys_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are concise."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello!"
+        },
+        {
+          "role": "user",
+          "content": "2+2?"
+        }
+      ],
+      "expected": "<start_of_turn>user\nYou are concise.\n\nHi<end_of_turn>\n<start_of_turn>model\nHello!<end_of_turn>\n<start_of_turn>user\n2+2?<end_of_turn>\n<start_of_turn>model\n"
+    },
+    {
+      "template": "gemma",
+      "name": "multi_turn_no_gen_prompt",
+      "add_generation_prompt": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief."
+        },
+        {
+          "role": "user",
+          "content": "Ping"
+        },
+        {
+          "role": "assistant",
+          "content": "Pong"
+        }
+      ],
+      "expected": "<start_of_turn>user\nBe brief.\n\nPing<end_of_turn>\n<start_of_turn>model\nPong<end_of_turn>\n"
+    },
+    {
+      "template": "raw",
+      "name": "single_user_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "expected": "Hello!"
+    },
+    {
+      "template": "raw",
+      "name": "multi_turn_sys_gen",
+      "add_generation_prompt": true,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are concise."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello!"
+        },
+        {
+          "role": "user",
+          "content": "2+2?"
+        }
+      ],
+      "expected": "You are concise.HiHello!2+2?"
+    },
+    {
+      "template": "raw",
+      "name": "multi_turn_no_gen_prompt",
+      "add_generation_prompt": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be brief."
+        },
+        {
+          "role": "user",
+          "content": "Ping"
+        },
+        {
+          "role": "assistant",
+          "content": "Pong"
+        }
+      ],
+      "expected": "Be brief.PingPong"
+    }
+  ]
+}

@@ -9,10 +9,12 @@
  */
 #include "runtime/session.h"
 #include "model/model_internal.h"
+#include "runtime/chat_template.h"
 #include "runtime/runtime.h"
 #include "runtime/runtime_internal.h"
 #include "runtime/sampler.h"
 #include "stream/stream.h"
+#include "tokenizer/tokenizer_hf.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -64,6 +66,22 @@ static void parse_eos_csv(hbi_runtime_session *s, const char *str) {
     }
 }
 
+static void populate_chat_template(hbi_runtime_session *s, const hbi_load_session *model) {
+    if (s->config.chat_template != HBI_CHAT_TEMPLATE_AUTO) {
+        s->chat_template = s->config.chat_template;
+        return;
+    }
+    const hbi_hf_tokenizer_spec *hf_spec = hbi_tokenizer_hf_from_manager(s->tok_mgr);
+    const hbi_model_metadata *md = model ? hbi_load_session_metadata(model) : NULL;
+    const char *arch = md ? hbi_model_metadata_get(md, "architecture") : NULL;
+    const char *ct_str = hf_spec ? hf_spec->chat_template : NULL;
+    if (ct_str || arch) {
+        s->chat_template = hbi_chat_template_detect(ct_str, arch);
+    } else {
+        s->chat_template = HBI_CHAT_TEMPLATE_RAW;
+    }
+}
+
 static void populate_eos_ids(hbi_runtime_session *s, const hbi_load_session *model) {
     s->eos_count = 0;
     if (s->config.eos_ids && s->config.n_eos > 0) {
@@ -74,17 +92,25 @@ static void populate_eos_ids(hbi_runtime_session *s, const hbi_load_session *mod
     if (s->config.eos_token_id != 0) {
         add_eos_id(s, s->config.eos_token_id);
     }
-    if (s->eos_count == 0 && model) {
-        const hbi_model_metadata *md = hbi_load_session_metadata(model);
-        if (md) {
-            const char *eos_str = hbi_model_metadata_get(md, "generation.eos_token_id");
-            if (!eos_str || eos_str[0] == '\0') {
-                eos_str = hbi_model_metadata_get(md, "eos_token_id");
+    if (s->eos_count == 0) {
+        if (model) {
+            const hbi_model_metadata *md = hbi_load_session_metadata(model);
+            if (md) {
+                parse_eos_csv(s, hbi_model_metadata_get(md, "eos_token_id"));
+                parse_eos_csv(s, hbi_model_metadata_get(md, "generation.eos_token_id"));
             }
-            parse_eos_csv(s, eos_str);
-            if (s->eos_count > 0 && s->config.eos_token_id == 0) {
-                s->config.eos_token_id = s->eos_list[0];
+        }
+        if (s->tok_mgr) {
+            const hbi_vocabulary *vocab = hbi_tokenizer_manager_vocabulary(s->tok_mgr);
+            uint32_t tpl_stops[8] = {0};
+            size_t n_tpl = hbi_chat_template_stop_tokens(s->chat_template, vocab, tpl_stops,
+                                                         HB_ARRAY_LEN(tpl_stops));
+            for (size_t i = 0; i < n_tpl; i++) {
+                add_eos_id(s, tpl_stops[i]);
             }
+        }
+        if (s->eos_count > 0 && s->config.eos_token_id == 0) {
+            s->config.eos_token_id = s->eos_list[0];
         }
     }
     s->config.eos_ids = s->eos_count > 0 ? s->eos_list : NULL;
@@ -195,6 +221,7 @@ hbi_status hbi_runtime_session_create(const hbi_load_session *model,
         s->config.greedy = true;
     }
     apply_default_config(&s->config);
+    populate_chat_template(s, model);
     populate_eos_ids(s, model);
     populate_sampler_defaults(s, model);
 
