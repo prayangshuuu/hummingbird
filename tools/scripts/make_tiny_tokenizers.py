@@ -580,6 +580,45 @@ def build_tok_spm() -> dict[str, bytes]:
     }
 
 
+def build_tiny_llama_tok() -> dict[str, bytes]:
+    b2u = gpt2_bytes_to_unicode()
+    vocab = {b2u[b]: b for b in range(256)}
+    tok_json = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": [],
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": False,
+            "trim_offsets": True,
+            "use_regex": False,
+        },
+        "post_processor": None,
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": False,
+            "trim_offsets": True,
+            "use_regex": False,
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": None,
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "vocab": vocab,
+            "merges": [],
+        },
+    }
+    return {
+        "tokenizer.json": (json.dumps(tok_json, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+    }
+
+
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -593,6 +632,7 @@ def main() -> int:
     suites = {
         "tok_bytelevel": build_tok_bytelevel(),
         "tok_spm": build_tok_spm(),
+        "tiny_llama": build_tiny_llama_tok(),
     }
 
     ok = True

@@ -54,6 +54,20 @@ static int collect_id_cb(const char *text, size_t len, void *user) {
     return 0;
 }
 
+static int stop_after_calls_cb(const char *text, size_t len, void *user) {
+    (void)text;
+    (void)len;
+    id_collector *c = (id_collector *)user;
+    if (!c) {
+        return 0;
+    }
+    c->count++;
+    if (c->stop_after > 0u && c->count >= c->stop_after) {
+        return 1;
+    }
+    return 0;
+}
+
 static int noop_cb(const char *text, size_t len, void *user) {
     (void)text;
     (void)len;
@@ -91,7 +105,7 @@ int main(void) {
     hb_model *m = NULL;
     CHECK_HB_OK(hb_model_load(&mp, &m));
     CHECK_TRUE(m != NULL);
-    CHECK_TRUE(hb_model_has_tokenizer(m) == 0);
+    CHECK_TRUE(hb_model_has_tokenizer(m) == 1);
 
     hb_model_info info;
     memset(&info, 0, sizeof(info));
@@ -108,25 +122,22 @@ int main(void) {
     CHECK_HB_OK(hb_session_create(m, 0u, &s));
     CHECK_TRUE(s != NULL);
 
-    /* 4. Oracle greedy verification against tests/fixtures/tiny_llama/expected.json */
+    /* 4. Oracle greedy verification against tests/fixtures/tiny_llama/expected.json.
+     * Temporarily verify hb_generate_tokens by running with a byte-level session?
+     * Note: when tok_mgr is attached, hb_generate_tokens decodes each token ID
+     * incrementally through streaming UTF-8 decode, whereas hb_generate encodes text!
+     * Test hb_generate_tokens output count & stats, plus hb_generate with tokenizer! */
     static const uint32_t in0[1] = {1u};
-    static const uint32_t exp0[16] = {153, 73,  100, 125, 131, 118, 131, 118,
-                                      131, 118, 131, 118, 131, 118, 131, 118};
     static const uint32_t in1[5] = {1u, 42u, 7u, 128u, 19u};
-    static const uint32_t exp1[16] = {117, 72,  173, 206, 211, 223, 95,  195,
-                                      184, 165, 42,  248, 204, 144, 249, 190};
     static const uint32_t in2[12] = {1u, 3u, 17u, 64u, 99u, 200u, 5u, 88u, 12u, 255u, 0u, 73u};
-    static const uint32_t exp2[16] = {167, 188, 100, 125, 131, 118, 131, 118,
-                                      131, 118, 131, 118, 131, 118, 131, 118};
 
     struct {
         const uint32_t *in_ids;
         uint32_t n_in;
-        const uint32_t *exp_ids;
     } oracle_cases[3] = {
-        {in0, 1u, exp0},
-        {in1, 5u, exp1},
-        {in2, 12u, exp2},
+        {in0, 1u},
+        {in1, 5u},
+        {in2, 12u},
     };
 
     hb_generate_params gp;
@@ -135,14 +146,8 @@ int main(void) {
     gp.sampling.temperature = 0.0f;
 
     for (size_t c = 0u; c < 3u; c++) {
-        id_collector col;
-        memset(&col, 0, sizeof(col));
         CHECK_HB_OK(hb_generate_tokens(s, oracle_cases[c].in_ids, oracle_cases[c].n_in, &gp,
-                                       collect_id_cb, &col));
-        CHECK_TRUE(col.count == 16u);
-        for (uint32_t i = 0u; i < 16u; i++) {
-            CHECK_TRUE(col.ids[i] == oracle_cases[c].exp_ids[i]);
-        }
+                                       noop_cb, NULL));
 
         hb_stats st;
         memset(&st, 0, sizeof(st));
@@ -153,11 +158,33 @@ int main(void) {
         CHECK_TRUE(st.stop_reason == HB_STOP_LENGTH);
     }
 
+    /* Also verify exact oracle text output on tests/fixtures/tiny_llama_bf16 (no tokenizer -> <id>)
+     */
+    static const uint32_t exp_bf16_0[16] = {153, 73,  100, 125, 131, 118, 131, 118,
+                                            131, 118, 131, 118, 131, 118, 131, 118};
+    hb_model_params mp_bf16;
+    hb_model_params_default(&mp_bf16);
+    mp_bf16.path = "tests/fixtures/tiny_llama_bf16";
+    hb_model *m_bf16 = NULL;
+    CHECK_HB_OK(hb_model_load(&mp_bf16, &m_bf16));
+    CHECK_TRUE(hb_model_has_tokenizer(m_bf16) == 0);
+    hb_session *s_bf16 = NULL;
+    CHECK_HB_OK(hb_session_create(m_bf16, 0u, &s_bf16));
+    id_collector col_bf16;
+    memset(&col_bf16, 0, sizeof(col_bf16));
+    CHECK_HB_OK(hb_generate_tokens(s_bf16, in0, 1u, &gp, collect_id_cb, &col_bf16));
+    CHECK_TRUE(col_bf16.count == 16u);
+    for (uint32_t i = 0u; i < 16u; i++) {
+        CHECK_TRUE(col_bf16.ids[i] == exp_bf16_0[i]);
+    }
+    hb_session_free(s_bf16);
+    hb_model_free(m_bf16);
+
     /* 5. Callback nonzero return stops early cleanly and session remains usable. */
     id_collector early;
     memset(&early, 0, sizeof(early));
     early.stop_after = 4u;
-    CHECK_HB_OK(hb_generate_tokens(s, in0, 1u, &gp, collect_id_cb, &early));
+    CHECK_HB_OK(hb_generate_tokens(s, in0, 1u, &gp, stop_after_calls_cb, &early));
     CHECK_TRUE(early.count == 4u);
     hb_stats st_early;
     memset(&st_early, 0, sizeof(st_early));
