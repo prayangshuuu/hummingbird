@@ -421,6 +421,24 @@ hbi_chat_template_id hbi_runtime_session_chat_template(const hbi_runtime_session
     return s ? s->chat_template : HBI_CHAT_TEMPLATE_RAW;
 }
 
+hbi_status hbi_runtime_session_copy_logits(const hbi_runtime_session *s, float *out, uint32_t cap,
+                                           uint32_t *out_vocab) {
+    if (!s || !s->logits || s->logits_vocab == 0u) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "copy_logits: logits unavailable");
+    }
+    if (out_vocab) {
+        *out_vocab = s->logits_vocab;
+    }
+    if (out) {
+        if (cap < s->logits_vocab) {
+            return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0, "copy_logits: cap %u < vocab %u", cap,
+                                s->logits_vocab);
+        }
+        memcpy(out, s->logits, (size_t)s->logits_vocab * sizeof(float));
+    }
+    return HBI_OK;
+}
+
 void hbi_session_clear_cancel(hbi_runtime_session *s) {
     if (s) {
         atomic_store_explicit(&s->cancel_flag, false, memory_order_release);

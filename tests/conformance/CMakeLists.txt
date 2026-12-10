@@ -10,3 +10,15 @@ add_test(NAME conformance_tokenizer
 set_tests_properties(conformance_tokenizer PROPERTIES
                      LABELS conformance
                      SKIP_RETURN_CODE 77)
+
+add_executable(test_model_greedy test_model_greedy.c)
+target_include_directories(test_model_greedy PRIVATE "${HB_SRC_DIR}")
+target_link_libraries(test_model_greedy PRIVATE hummingbird)
+hb_apply_common(test_model_greedy)
+
+add_test(NAME models_greedy
+         COMMAND test_model_greedy --auto
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(models_greedy PROPERTIES
+                     LABELS models
+                     SKIP_RETURN_CODE 77)

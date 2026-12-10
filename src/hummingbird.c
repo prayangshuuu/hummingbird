@@ -7,6 +7,7 @@
  * modules under src/.
  */
 #include "hummingbird/hummingbird.h"
+#include "hummingbird/hummingbird_experimental.h"
 
 #include "adapter/adapter.h"
 #include "adapter/adapter_gpt_oss.h"
@@ -729,4 +730,151 @@ const char *hb_chat_format_turn_end(const hb_session *s, const char *chat_templa
         return "";
     }
     return hbi_chat_format_turn_end(tpl);
+}
+
+/* ── Experimental API (hummingbird_experimental.h) ───────────────────────── */
+
+int hb_x_available(void) {
+    return 1;
+}
+
+hb_status hb_x_tokenize(const hb_model *m, const char *text, int add_special_tokens,
+                        uint32_t *out_ids, uint32_t max_ids, uint32_t *out_count) {
+    if (!m || !text || !out_count) {
+        HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hb_x_tokenize: NULL arg");
+        return HB_ERR_INVALID_ARG;
+    }
+    *out_count = 0u;
+    size_t len = strlen(text);
+    if (!m->tok_mgr) {
+        *out_count = (uint32_t)len;
+        if (out_ids) {
+            if (max_ids < len) {
+                HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hb_x_tokenize: buffer too small");
+                return HB_ERR_INVALID_ARG;
+            }
+            for (size_t i = 0u; i < len; i++) {
+                out_ids[i] = (uint32_t)(uint8_t)text[i];
+            }
+        }
+        return HB_OK;
+    }
+
+    hbi_token_sequence *seq = NULL;
+    hbi_status st = hbi_token_sequence_create(&seq, m->allocator);
+    if (st != HBI_OK) {
+        return map_status(st);
+    }
+    bool add_sp = true;
+    if (add_special_tokens >= 0) {
+        add_sp = (add_special_tokens != 0);
+    } else if (m->hf_spec) {
+        const char *bos =
+            m->hf_spec->post_has_bos ? m->hf_spec->post_bos_token : m->hf_spec->cfg_bos_token;
+        if (bos && bos[0] != '\0' && strncmp(text, bos, strlen(bos)) == 0) {
+            add_sp = false;
+        }
+    }
+    st = hbi_tokenizer_manager_encode_with_options(m->tok_mgr, text, len, add_sp, true, seq);
+    if (st == HBI_OK) {
+        uint32_t n = hbi_token_sequence_count(seq);
+        *out_count = n;
+        if (out_ids) {
+            if (max_ids < n) {
+                hbi_token_sequence_destroy(seq);
+                HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hb_x_tokenize: buffer too small");
+                return HB_ERR_INVALID_ARG;
+            }
+            const hbi_token_id *src = hbi_token_sequence_data(seq);
+            memcpy(out_ids, src, (size_t)n * sizeof(uint32_t));
+        }
+    }
+    hbi_token_sequence_destroy(seq);
+    return map_status(st);
+}
+
+hb_status hb_x_chat_format(const hb_model *m, const hb_chat_message *msgs, size_t n,
+                           int add_generation_prompt, char *out, size_t cap, size_t *out_len) {
+    if (!m || (n > 0u && !msgs)) {
+        HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hb_x_chat_format: NULL arg");
+        return HB_ERR_INVALID_ARG;
+    }
+    hbi_chat_message stack_msgs[32];
+    hbi_chat_message *im = stack_msgs;
+    if (n > 32u) {
+        im = (hbi_chat_message *)hbi_alloc(m->allocator, n * sizeof(hbi_chat_message), 8,
+                                           HBI_MEM_SCRATCH);
+        if (!im) {
+            HBI_ERR_SET(HBI_ERR_OOM, 0, "hb_x_chat_format: OOM");
+            return HB_ERR_NO_MEMORY;
+        }
+    }
+    for (size_t i = 0u; i < n; i++) {
+        im[i].role = msgs[i].role;
+        im[i].content = msgs[i].content;
+    }
+    hbi_status st =
+        hbi_chat_format(m->chat_template, im, n, add_generation_prompt != 0, out, cap, out_len);
+    if (n > 32u) {
+        hbi_free(m->allocator, im);
+    }
+    return map_status(st);
+}
+
+typedef struct exp_ids_ctx {
+    const hbi_runtime_session *rt;
+    uint32_t *out_ids;
+    uint32_t max_ids;
+    uint32_t count;
+    float *first_logits;
+    uint32_t logits_cap;
+    uint32_t *out_vocab;
+    bool captured_logits;
+} exp_ids_ctx;
+
+static void on_exp_token_id(uint32_t token_id, const char *text, void *ud) {
+    HB_UNUSED(text);
+    exp_ids_ctx *ctx = (exp_ids_ctx *)ud;
+    if (!ctx) {
+        return;
+    }
+    if (!ctx->captured_logits && ctx->first_logits && ctx->logits_cap > 0u) {
+        (void)hbi_runtime_session_copy_logits(ctx->rt, ctx->first_logits, ctx->logits_cap,
+                                              ctx->out_vocab);
+        ctx->captured_logits = true;
+    }
+    if (token_id != HBI_TOKEN_INVALID_ID && ctx->out_ids && ctx->count < ctx->max_ids) {
+        ctx->out_ids[ctx->count++] = token_id;
+    }
+}
+
+hb_status hb_x_generate_ids(hb_session *s, const uint32_t *in_ids, uint32_t n_in,
+                            const hb_generate_params *p, uint32_t *out_ids, uint32_t *out_n,
+                            float *out_first_logits, uint32_t logits_cap, uint32_t *out_vocab) {
+    if (!s || !s->rt || !in_ids || n_in == 0u || !out_n) {
+        HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hb_x_generate_ids: NULL arg");
+        return HB_ERR_INVALID_ARG;
+    }
+    hb_generate_params eff;
+    hb_status pub_st = validate_and_apply_gen_params(s, p, &eff);
+    if (pub_st != HB_OK) {
+        return pub_st;
+    }
+    *out_n = 0u;
+    exp_ids_ctx ctx = {
+        .rt = s->rt,
+        .out_ids = out_ids,
+        .max_ids = eff.max_new_tokens > 0u ? eff.max_new_tokens : 128u,
+        .count = 0u,
+        .first_logits = out_first_logits,
+        .logits_cap = logits_cap,
+        .out_vocab = out_vocab,
+        .captured_logits = false,
+    };
+    hbi_status st = hbi_runtime_generate_tokens(s->rt, in_ids, n_in, on_exp_token_id, &ctx);
+    if (st == HBI_OK && !ctx.captured_logits && out_first_logits && logits_cap > 0u) {
+        (void)hbi_runtime_session_copy_logits(s->rt, out_first_logits, logits_cap, out_vocab);
+    }
+    *out_n = ctx.count;
+    return map_status(st);
 }

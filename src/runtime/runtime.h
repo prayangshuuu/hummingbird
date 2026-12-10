@@ -82,6 +82,8 @@ void hbi_session_clear_cancel(hbi_runtime_session *s);
 hbi_status hbi_runtime_session_stats(const hbi_runtime_session *s, hbi_runtime_stats *out);
 hbi_status hbi_runtime_session_context_used(const hbi_runtime_session *s, uint32_t *out_n_past,
                                             uint32_t *out_ctx_len);
+hbi_status hbi_runtime_session_copy_logits(const hbi_runtime_session *s, float *out, uint32_t cap,
+                                           uint32_t *out_vocab);
 hbi_chat_template_id hbi_runtime_session_chat_template(const hbi_runtime_session *s);
 hbi_status hbi_runtime_session_set_ctx_len(hbi_runtime_session *s, uint32_t ctx_len);
 hbi_status hbi_runtime_session_configure_generate(hbi_runtime_session *s, uint32_t max_new_tokens,
