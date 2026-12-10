@@ -330,7 +330,8 @@ hbi_status hbi_runtime_generate_chat(hbi_runtime_session *s, const hbi_chat_mess
         return st;
     }
     size_t need = 0u;
-    st = hbi_chat_format(s->chat_template, msgs, n_msgs, add_generation_prompt, NULL, 0u, &need);
+    st = hbi_chat_format_with_default(s->chat_template, s->default_system_prompt, msgs, n_msgs,
+                                      add_generation_prompt, s->allocator, NULL, 0u, &need);
     if (st != HBI_OK) {
         return st;
     }
@@ -338,15 +339,16 @@ hbi_status hbi_runtime_generate_chat(hbi_runtime_session *s, const hbi_chat_mess
     if (!formatted) {
         return HBI_ERR_SET(HBI_ERR_OOM, 0, "generate_chat: format OOM");
     }
-    st = hbi_chat_format(s->chat_template, msgs, n_msgs, add_generation_prompt, formatted,
-                         need + 1u, &need);
+    st = hbi_chat_format_with_default(s->chat_template, s->default_system_prompt, msgs, n_msgs,
+                                      add_generation_prompt, s->allocator, formatted, need + 1u,
+                                      &need);
     if (st != HBI_OK) {
         hbi_free(s->allocator, formatted);
         return st;
     }
-    bool add_special =
-        !hbi_chat_template_has_bos(s->chat_template) && !prompt_already_has_bos(s, formatted);
-    st = hbi_runtime_generate_with_options(s, formatted, add_special, on_text, user_data);
+    /* Match HF apply_chat_template(tokenize=True): chat templates embed BOS explicitly if needed.
+     */
+    st = hbi_runtime_generate_with_options(s, formatted, false, on_text, user_data);
     hbi_free(s->allocator, formatted);
     return st;
 }

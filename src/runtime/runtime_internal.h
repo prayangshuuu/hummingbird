@@ -63,6 +63,7 @@ typedef struct hbi_runtime_session {
     uint32_t eos_list[16];
     uint32_t eos_count;
     hbi_chat_template_id chat_template;
+    const char *default_system_prompt;
     hbi_runtime_stats stats;
     uint32_t prefill_tokens;
     uint64_t total_tokens_generated;

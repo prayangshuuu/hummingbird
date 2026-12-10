@@ -39,6 +39,7 @@ struct hb_model {
     hbi_hf_tokenizer_spec *hf_spec;
     hbi_tokenizer_manager *tok_mgr;
     hbi_chat_template_id chat_template;
+    const char *default_system_prompt;
     hb_model_info info;
     int n_threads;
     uint64_t ram_budget_bytes;
@@ -355,6 +356,7 @@ hb_status hb_model_load(const hb_model_params *p, hb_model **out) {
     const char *arch = md ? hbi_model_metadata_get(md, "architecture") : NULL;
     const char *ct_str = m->hf_spec ? m->hf_spec->chat_template : NULL;
     m->chat_template = hbi_chat_template_detect(ct_str, arch);
+    m->default_system_prompt = hbi_chat_template_default_system(ct_str);
 
     uint64_t total_params = 0u;
     const hbi_model_manifest *manifest = hbi_load_session_manifest(m->load_session);
@@ -440,21 +442,24 @@ hb_status hb_session_create(hb_model *m, uint32_t ctx_len, hb_session **out) {
     cfg.max_new_tokens = 128u;
     cfg.greedy = true;
     cfg.chat_template = m->chat_template;
+    if (ctx_len > 0u) {
+        if (m->info.ctx_len > 0u && ctx_len > m->info.ctx_len) {
+            HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
+                         "requested ctx_len %u exceeds model max_seq_length %u", ctx_len,
+                         m->info.ctx_len);
+            hbi_free(m->allocator, s);
+            return HB_ERR_INVALID_ARG;
+        }
+        cfg.max_seq_len_override = ctx_len;
+    } else if (m->info.ctx_len > 4096u) {
+        cfg.max_seq_len_override = 4096u;
+    }
 
     hbi_status st = hbi_runtime_session_create(m->load_session, m->adapter, m->tok_mgr, &cfg,
                                                m->allocator, &s->rt);
     if (st != HBI_OK) {
         hbi_free(m->allocator, s);
         return map_status(st);
-    }
-
-    if (ctx_len > 0u) {
-        st = hbi_runtime_session_set_ctx_len(s->rt, ctx_len);
-        if (st != HBI_OK) {
-            hbi_runtime_session_destroy(s->rt);
-            hbi_free(m->allocator, s);
-            return map_status(st);
-        }
     }
 
     *out = s;
@@ -720,8 +725,13 @@ hb_status hb_chat_format_turn(const hb_session *s, const char *chat_template,
     if (st != HBI_OK) {
         return map_status(st);
     }
-    return map_status(hbi_chat_format_turn(tpl, system_prompt, user_prompt, is_first_turn != 0, out,
-                                           cap, out_len));
+    const char *eff_sys = system_prompt;
+    if (is_first_turn != 0 && (!eff_sys || eff_sys[0] == '\0') && s->model &&
+        s->model->default_system_prompt && (!chat_template || chat_template[0] == '\0')) {
+        eff_sys = s->model->default_system_prompt;
+    }
+    return map_status(
+        hbi_chat_format_turn(tpl, eff_sys, user_prompt, is_first_turn != 0, out, cap, out_len));
 }
 
 const char *hb_chat_format_turn_end(const hb_session *s, const char *chat_template) {
@@ -814,7 +824,8 @@ hb_status hb_x_chat_format(const hb_model *m, const hb_chat_message *msgs, size_
         im[i].content = msgs[i].content;
     }
     hbi_status st =
-        hbi_chat_format(m->chat_template, im, n, add_generation_prompt != 0, out, cap, out_len);
+        hbi_chat_format_with_default(m->chat_template, m->default_system_prompt, im, n,
+                                     add_generation_prompt != 0, m->allocator, out, cap, out_len);
     if (n > 32u) {
         hbi_free(m->allocator, im);
     }

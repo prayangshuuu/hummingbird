@@ -16,6 +16,7 @@
 extern "C" {
 #endif
 
+typedef struct hbi_allocator hbi_allocator;
 typedef struct hbi_vocabulary hbi_vocabulary;
 
 typedef enum hbi_chat_template_id {
@@ -40,6 +41,13 @@ typedef struct hbi_chat_message {
 hbi_status hbi_chat_format(hbi_chat_template_id id, const hbi_chat_message *msgs, size_t n,
                            bool add_generation_prompt, char *out, size_t cap, size_t *out_len);
 
+/* Format `msgs[0..n-1]`, prepending `default_system` as a leading system message when
+ * non-empty and `msgs[0].role` is not already "system". */
+hbi_status hbi_chat_format_with_default(hbi_chat_template_id id, const char *default_system,
+                                        const hbi_chat_message *msgs, size_t n,
+                                        bool add_generation_prompt, hbi_allocator *alloc, char *out,
+                                        size_t cap, size_t *out_len);
+
 /* Format a single incremental chat turn for KV-reusing multi-turn chat:
  *   - is_first_turn=true: formats optional system_prompt + user_prompt + gen prompt.
  *   - is_first_turn=false: formats ONLY user_prompt + gen prompt (no BOS, no system). */
@@ -62,6 +70,10 @@ hbi_status hbi_chat_template_parse(const char *name, hbi_chat_template_id *out_i
  * model `architecture` fallback. Logs selection; warns and returns RAW if unknown. */
 hbi_chat_template_id hbi_chat_template_detect(const char *chat_template_str,
                                               const char *architecture);
+
+/* Return the model's hardcoded default system prompt from `chat_template_str`
+ * (e.g. Qwen2.5 / SmolLM2), or NULL if none is specified. */
+const char *hbi_chat_template_default_system(const char *chat_template_str);
 
 /* True when the formatted output already begins with the model family's BOS token
  * (e.g. "<|begin_of_text|>" for Llama-3, "<s>" for Llama-2) so encode must not double-add BOS. */

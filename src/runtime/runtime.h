@@ -60,6 +60,7 @@ typedef struct hbi_runtime_config {
     hbi_sampler_type sampler; /* Added for HBI_SAMPLER_GREEDY etc. */
     hbi_sampler_config sampler_config;
     hbi_chat_template_id chat_template; /* HBI_CHAT_TEMPLATE_AUTO = auto-detect */
+    uint32_t max_seq_len_override;      /* 0 = model default; caps KV allocation if smaller */
 } hbi_runtime_config;
 
 /* Forward declarations */

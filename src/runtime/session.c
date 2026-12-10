@@ -67,18 +67,21 @@ static void parse_eos_csv(hbi_runtime_session *s, const char *str) {
 }
 
 static void populate_chat_template(hbi_runtime_session *s, const hbi_load_session *model) {
-    if (s->config.chat_template != HBI_CHAT_TEMPLATE_AUTO) {
-        s->chat_template = s->config.chat_template;
-        return;
-    }
     const hbi_hf_tokenizer_spec *hf_spec = hbi_tokenizer_hf_from_manager(s->tok_mgr);
     const hbi_model_metadata *md = model ? hbi_load_session_metadata(model) : NULL;
     const char *arch = md ? hbi_model_metadata_get(md, "architecture") : NULL;
     const char *ct_str = hf_spec ? hf_spec->chat_template : NULL;
-    if (ct_str || arch) {
+    if (s->config.chat_template != HBI_CHAT_TEMPLATE_AUTO) {
+        s->chat_template = s->config.chat_template;
+    } else if (ct_str || arch) {
         s->chat_template = hbi_chat_template_detect(ct_str, arch);
     } else {
         s->chat_template = HBI_CHAT_TEMPLATE_RAW;
+    }
+    const char *def_sys = hbi_chat_template_default_system(ct_str);
+    if (def_sys && (s->config.chat_template == HBI_CHAT_TEMPLATE_AUTO ||
+                    (ct_str && hbi_chat_template_detect(ct_str, arch) == s->chat_template))) {
+        s->default_system_prompt = def_sys;
     }
 }
 
@@ -247,6 +250,11 @@ hbi_status hbi_runtime_session_create(const hbi_load_session *model,
             hbi_kv_manager_destroy(s->kv_manager);
             hbi_free(allocator, s);
             return st;
+        }
+        if (s->config.max_seq_len_override > 0u &&
+            (s->descriptor.max_seq_length == 0u ||
+             s->config.max_seq_len_override < s->descriptor.max_seq_length)) {
+            s->descriptor.max_seq_length = s->config.max_seq_len_override;
         }
 
         st = adapter->create_context(adapter, &s->descriptor, allocator, &s->model_ctx);

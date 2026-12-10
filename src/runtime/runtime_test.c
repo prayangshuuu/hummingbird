@@ -634,6 +634,35 @@ static void test_chat_templates_golden_and_detect(void) {
     HBI_CHECK(hbi_chat_template_has_bos(HBI_CHAT_TEMPLATE_LLAMA3));
     HBI_CHECK(hbi_chat_template_has_bos(HBI_CHAT_TEMPLATE_LLAMA2));
     HBI_CHECK(!hbi_chat_template_has_bos(HBI_CHAT_TEMPLATE_CHATML));
+
+    /* Default system prompt detection & hbi_chat_format_with_default */
+    const char *smol_ct = "{% for m in messages %}<|im_start|>{{m.role}}{% endfor %}"
+                          "You are a helpful AI assistant named SmolLM, trained by Hugging Face";
+    const char *qwen25_ct = "{% for m in messages %}<|im_start|>{{m.role}}{% endfor %}"
+                            "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+    const char *qwen3_ct = "{% for m in messages %}<|im_start|>{{m.role}}{% endfor %}";
+    HBI_CHECK_STR_EQ(hbi_chat_template_default_system(smol_ct),
+                     "You are a helpful AI assistant named SmolLM, trained by Hugging Face");
+    HBI_CHECK_STR_EQ(hbi_chat_template_default_system(qwen25_ct),
+                     "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.");
+    HBI_CHECK(hbi_chat_template_default_system(qwen3_ct) == NULL);
+
+    char def_buf[512];
+    size_t def_len = 0u;
+    HBI_CHECK_EQ_INT(hbi_chat_format_with_default(HBI_CHAT_TEMPLATE_CHATML, "DefSys", &one, 1u,
+                                                  true, NULL, def_buf, sizeof(def_buf), &def_len),
+                     HBI_OK);
+    HBI_CHECK_STR_EQ(def_buf, "<|im_start|>system\nDefSys<|im_end|>\n"
+                              "<|im_start|>user\nhello<|im_end|>\n"
+                              "<|im_start|>assistant\n");
+    hbi_chat_message with_sys[2] = {{.role = "system", .content = "Custom"},
+                                    {.role = "user", .content = "Hi"}};
+    HBI_CHECK_EQ_INT(hbi_chat_format_with_default(HBI_CHAT_TEMPLATE_CHATML, "DefSys", with_sys, 2u,
+                                                  true, NULL, def_buf, sizeof(def_buf), &def_len),
+                     HBI_OK);
+    HBI_CHECK_STR_EQ(def_buf, "<|im_start|>system\nCustom<|im_end|>\n"
+                              "<|im_start|>user\nHi<|im_end|>\n"
+                              "<|im_start|>assistant\n");
 }
 
 static void test_chat_stop_tokens_union_and_bos_guard(void) {
@@ -817,13 +846,64 @@ static void test_chat_stop_tokens_union_and_bos_guard(void) {
     hbi_runtime_session_destroy(s);
     s = NULL;
     hbi_runtime_config cfg_chatml = {
-        .max_new_tokens = 2, .greedy = true, .chat_template = HBI_CHAT_TEMPLATE_CHATML};
+        .max_new_tokens = 2,
+        .greedy = true,
+        .chat_template = HBI_CHAT_TEMPLATE_CHATML,
+        .max_seq_len_override = 64u,
+    };
     HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, mgr_run, &cfg_chatml, alloc, &s),
                      HBI_OK);
+    uint32_t cap_used = 0u, cap_max = 0u;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_context_used(s, &cap_used, &cap_max), HBI_OK);
+    HBI_CHECK_EQ_INT((int)cap_max, 64);
     HBI_CHECK_EQ_INT(hbi_runtime_generate_chat(s, &m, 1u, true, NULL, NULL), HBI_OK);
     hbi_runtime_stats st_chat;
     HBI_CHECK_EQ_INT(hbi_runtime_session_stats(s, &st_chat), HBI_OK);
     HBI_CHECK(st_chat.prefill_tokens > 0u);
+
+    /* Verify generate_chat does NOT prepend extra BOS on Zephyr even when add_bos_token=true. */
+    const char *z_dir = HB_TEST_TMP_DIR "/chat_zephyr_bos";
+    HBI_CHECK_EQ_INT(hbi_dir_create(z_dir), HBI_OK);
+    char z_tc[256];
+    snprintf(z_tc, sizeof(z_tc), "%s/tokenizer_config.json", z_dir);
+    /* Write tokenizer_config with add_bos_token=true and zephyr template next to byte vocab. */
+    FILE *fzj = fopen(HB_TEST_TMP_DIR "/chat_zephyr_bos/tokenizer.json", "wb");
+    HBI_CHECK(fzj != NULL);
+    FILE *src_tj = fopen(tj2, "rb");
+    HBI_CHECK(src_tj != NULL);
+    char cbuf[1024];
+    size_t nr;
+    while ((nr = fread(cbuf, 1u, sizeof(cbuf), src_tj)) > 0u) {
+        fwrite(cbuf, 1u, nr, fzj);
+    }
+    fclose(src_tj);
+    fclose(fzj);
+    FILE *fzc = fopen(z_tc, "wb");
+    HBI_CHECK(fzc != NULL);
+    fputs("{\"bos_token\":\"\\u0001\",\"eos_token\":\"\\u0002\",\"add_bos_token\":true,"
+          "\"chat_template\":\"<|user|>\\n{{m.content}}</s>\\n<|assistant|>\\n\"}",
+          fzc);
+    fclose(fzc);
+
+    hbi_hf_tokenizer_spec *spec_z = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(z_dir, alloc, &spec_z), HBI_OK);
+    hbi_tokenizer_manager *mgr_z = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(spec_z, alloc, &mgr_z), HBI_OK);
+    hbi_runtime_session_destroy(s);
+    s = NULL;
+    hbi_runtime_config cfg_z = {.max_new_tokens = 1, .greedy = true};
+    HBI_CHECK_EQ_INT(hbi_runtime_session_create(model, adapter, mgr_z, &cfg_z, alloc, &s), HBI_OK);
+    HBI_CHECK_EQ_INT((int)s->chat_template, (int)HBI_CHAT_TEMPLATE_ZEPHYR);
+    HBI_CHECK_EQ_INT(hbi_runtime_generate_chat(s, &m, 1u, true, NULL, NULL), HBI_OK);
+    size_t exp_zlen = 0u;
+    HBI_CHECK_EQ_INT(hbi_chat_format(HBI_CHAT_TEMPLATE_ZEPHYR, &m, 1u, true, NULL, 0u, &exp_zlen),
+                     HBI_OK);
+    hbi_runtime_stats st_z;
+    HBI_CHECK_EQ_INT(hbi_runtime_session_stats(s, &st_z), HBI_OK);
+    HBI_CHECK_EQ_INT((int)st_z.prefill_tokens, (int)exp_zlen);
+
+    hbi_tokenizer_manager_destroy(mgr_z);
+    hbi_hf_tokenizer_spec_destroy(spec_z);
 
     hbi_tokenizer_manager_destroy(mgr_run);
     hbi_hf_tokenizer_spec_destroy(spec_run);

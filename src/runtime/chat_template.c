@@ -2,6 +2,7 @@
 #include "runtime/chat_template.h"
 
 #include "logging/logging.h"
+#include "memory/memory.h"
 #include "tokenizer/tokenizer.h"
 
 #include <ctype.h>
@@ -163,6 +164,22 @@ hbi_chat_template_id hbi_chat_template_detect(const char *chat_template_str,
                     hbi_chat_template_name(detected), source, architecture ? architecture : "");
     }
     return detected;
+}
+
+const char *hbi_chat_template_default_system(const char *chat_template_str) {
+    if (!chat_template_str || chat_template_str[0] == '\0') {
+        return NULL;
+    }
+    static const char *const k_defaults[] = {
+        "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
+        "You are a helpful AI assistant named SmolLM, trained by Hugging Face",
+    };
+    for (size_t i = 0u; i < HB_ARRAY_LEN(k_defaults); i++) {
+        if (strstr(chat_template_str, k_defaults[i]) != NULL) {
+            return k_defaults[i];
+        }
+    }
+    return NULL;
 }
 
 bool hbi_chat_template_has_bos(hbi_chat_template_id id) {
@@ -424,6 +441,44 @@ hbi_status hbi_chat_format(hbi_chat_template_id id, const hbi_chat_message *msgs
                             w.pos + 1u);
     }
     return HBI_OK;
+}
+
+hbi_status hbi_chat_format_with_default(hbi_chat_template_id id, const char *default_system,
+                                        const hbi_chat_message *msgs, size_t n,
+                                        bool add_generation_prompt, hbi_allocator *alloc, char *out,
+                                        size_t cap, size_t *out_len) {
+    if (n > 0u && !msgs) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "chat_format_with_default: NULL msgs");
+    }
+    bool prepend = default_system && default_system[0] != '\0' &&
+                   (n == 0u || !msgs[0].role || strcmp(msgs[0].role, "system") != 0);
+    if (!prepend) {
+        return hbi_chat_format(id, msgs, n, add_generation_prompt, out, cap, out_len);
+    }
+    size_t eff_n = n + 1u;
+    hbi_chat_message stack_msgs[32];
+    hbi_chat_message *heap_msgs = NULL;
+    hbi_chat_message *dst = stack_msgs;
+    if (eff_n > 32u) {
+        hbi_allocator *a = alloc ? alloc : hbi_allocator_system();
+        heap_msgs =
+            (hbi_chat_message *)hbi_alloc(a, eff_n * sizeof(hbi_chat_message), 8, HBI_MEM_SCRATCH);
+        if (!heap_msgs) {
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "chat_format_with_default: OOM");
+        }
+        dst = heap_msgs;
+    }
+    dst[0].role = "system";
+    dst[0].content = default_system;
+    for (size_t i = 0u; i < n; i++) {
+        dst[i + 1u] = msgs[i];
+    }
+    hbi_status st = hbi_chat_format(id, dst, eff_n, add_generation_prompt, out, cap, out_len);
+    if (heap_msgs) {
+        hbi_allocator *a = alloc ? alloc : hbi_allocator_system();
+        hbi_free(a, heap_msgs);
+    }
+    return st;
 }
 
 const char *hbi_chat_format_turn_end(hbi_chat_template_id id) {

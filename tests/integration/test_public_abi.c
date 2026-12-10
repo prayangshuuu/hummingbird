@@ -118,6 +118,17 @@ int main(void) {
     CHECK_TRUE(info.ctx_len == 128u);
     CHECK_TRUE(info.n_params > 0u);
 
+    hb_session *s_bad = NULL;
+    CHECK_TRUE(hb_session_create(m, info.ctx_len + 1u, &s_bad) == HB_ERR_INVALID_ARG);
+    CHECK_TRUE(s_bad == NULL);
+
+    hb_session *s_cap = NULL;
+    CHECK_HB_OK(hb_session_create(m, 64u, &s_cap));
+    uint32_t cap_used = 0u, cap_max = 0u;
+    CHECK_HB_OK(hb_session_context_used(s_cap, &cap_used, &cap_max));
+    CHECK_TRUE(cap_max == 64u);
+    hb_session_free(s_cap);
+
     hb_session *s = NULL;
     CHECK_HB_OK(hb_session_create(m, 0u, &s));
     CHECK_TRUE(s != NULL);

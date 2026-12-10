@@ -475,7 +475,7 @@ int hb_cmd_chat(int argc, char **argv) {
             break;
         }
 
-        gp.add_special_tokens = has_prev_turn ? 0 : -1;
+        gp.add_special_tokens = 0;
         asst_buf.len = 0u;
         if (asst_buf.data) {
             asst_buf.data[0] = '\0';
