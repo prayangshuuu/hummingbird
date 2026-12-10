@@ -509,14 +509,186 @@ static hbi_status pt_buf_replace_all(pt_dyn_buf *b, const char *pat, size_t pat_
     return st;
 }
 
+static hbi_status nfd_push_cp(hbi_allocator *a, uint32_t **buf, size_t *len, size_t *cap,
+                              uint32_t cp) {
+    if (*len == *cap) {
+        size_t ncap = (*cap) * 2u;
+        uint32_t *nb =
+            (uint32_t *)hbi_realloc(a, *buf, ncap * sizeof(uint32_t), 0, HBI_MEM_SCRATCH);
+        if (!nb) {
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "nfc: OOM");
+        }
+        *buf = nb;
+        *cap = ncap;
+    }
+    (*buf)[(*len)++] = cp;
+    return HBI_OK;
+}
+
+static hbi_status nfd_append_cp(hbi_allocator *a, uint32_t **buf, size_t *len, size_t *cap,
+                                uint32_t cp) {
+    if (cp >= 0xAC00u && cp <= 0xD7A3u) {
+        uint32_t s_idx = cp - 0xAC00u;
+        uint32_t l = 0x1100u + s_idx / 588u;
+        uint32_t v = 0x1161u + (s_idx % 588u) / 28u;
+        uint32_t t = s_idx % 28u;
+        hbi_status st = nfd_push_cp(a, buf, len, cap, l);
+        if (st == HBI_OK) {
+            st = nfd_push_cp(a, buf, len, cap, v);
+        }
+        if (st == HBI_OK && t > 0u) {
+            st = nfd_push_cp(a, buf, len, cap, 0x11A7u + t);
+        }
+        return st;
+    }
+    if (cp <= 0x10FFFFu) {
+        uint32_t d[2] = {0u, 0u};
+        uint32_t cnt = hbi_unicode_canonical_decomp(cp, d);
+        if (cnt > 0u) {
+            hbi_status st = nfd_append_cp(a, buf, len, cap, d[0]);
+            if (st == HBI_OK && cnt == 2u) {
+                st = nfd_append_cp(a, buf, len, cap, d[1]);
+            }
+            return st;
+        }
+    }
+    return nfd_push_cp(a, buf, len, cap, cp);
+}
+
+static hbi_status apply_nfc(pt_dyn_buf *b) {
+    if (b->len == 0u) {
+        return HBI_OK;
+    }
+    bool all_ascii = true;
+    for (size_t i = 0u; i < b->len; i++) {
+        if ((uint8_t)b->data[i] >= 0x80u) {
+            all_ascii = false;
+            break;
+        }
+    }
+    if (all_ascii) {
+        return HBI_OK;
+    }
+
+    hbi_allocator *a = b->a;
+    size_t cap = b->len * 3u + 16u;
+    size_t n = 0u;
+    uint32_t *cps = (uint32_t *)hbi_alloc(a, cap * sizeof(uint32_t), 0, HBI_MEM_SCRATCH);
+    if (!cps) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "nfc: buf OOM");
+    }
+
+    hbi_status st = HBI_OK;
+    size_t pos = 0u;
+    while (pos < b->len) {
+        decoded_cp d = next_cp(b->data, b->len, pos);
+        uint32_t val = d.valid ? d.cp : (0x80000000u | (uint32_t)(uint8_t)b->data[pos]);
+        st = nfd_append_cp(a, &cps, &n, &cap, val);
+        if (st != HBI_OK) {
+            hbi_free(a, cps);
+            return st;
+        }
+        pos += d.bytes > 0u ? d.bytes : 1u;
+    }
+
+    /* Canonical ordering of non-starter combining marks (stable insertion sort). */
+    size_t i = 0u;
+    while (i < n) {
+        uint8_t c0 = (cps[i] <= 0x10FFFFu) ? hbi_unicode_ccc(cps[i]) : 0u;
+        if (c0 == 0u) {
+            i++;
+            continue;
+        }
+        size_t j = i + 1u;
+        while (j < n) {
+            uint8_t cj = (cps[j] <= 0x10FFFFu) ? hbi_unicode_ccc(cps[j]) : 0u;
+            if (cj == 0u) {
+                break;
+            }
+            j++;
+        }
+        for (size_t k = i + 1u; k < j; k++) {
+            uint32_t key = cps[k];
+            uint8_t key_ccc = hbi_unicode_ccc(key);
+            size_t m = k;
+            while (m > i && hbi_unicode_ccc(cps[m - 1u]) > key_ccc) {
+                cps[m] = cps[m - 1u];
+                m--;
+            }
+            cps[m] = key;
+        }
+        i = j;
+    }
+
+    /* Canonical composition. */
+    size_t out_n = 0u;
+    size_t starter_idx = SIZE_MAX;
+    uint8_t last_ccc = 0u;
+    for (size_t k = 0u; k < n; k++) {
+        uint32_t ch = cps[k];
+        if (ch > 0x10FFFFu) {
+            cps[out_n++] = ch;
+            starter_idx = SIZE_MAX;
+            last_ccc = 0u;
+            continue;
+        }
+        uint8_t ch_ccc = hbi_unicode_ccc(ch);
+        uint32_t composed = 0u;
+        if (starter_idx != SIZE_MAX && (last_ccc == 0u || last_ccc < ch_ccc)) {
+            uint32_t starter = cps[starter_idx];
+            if (starter >= 0x1100u && starter <= 0x1112u && ch >= 0x1161u && ch <= 0x1175u) {
+                composed = 0xAC00u + ((starter - 0x1100u) * 21u + (ch - 0x1161u)) * 28u;
+            } else if (starter >= 0xAC00u && starter <= 0xD7A3u &&
+                       ((starter - 0xAC00u) % 28u) == 0u && ch >= 0x11A8u && ch <= 0x11C2u) {
+                composed = starter + (ch - 0x11A7u);
+            } else {
+                composed = hbi_unicode_canonical_comp(starter, ch);
+            }
+        }
+        if (composed != 0u) {
+            cps[starter_idx] = composed;
+        } else {
+            cps[out_n++] = ch;
+            if (ch_ccc == 0u) {
+                starter_idx = out_n - 1u;
+                last_ccc = 0u;
+            } else {
+                last_ccc = ch_ccc;
+            }
+        }
+    }
+
+    b->len = 0u;
+    for (size_t k = 0u; k < out_n; k++) {
+        uint8_t utf8[4];
+        uint32_t ulen = 0u;
+        if (cps[k] > 0x10FFFFu) {
+            utf8[0] = (uint8_t)(cps[k] & 0xFFu);
+            ulen = 1u;
+        } else {
+            ulen = hbi_utf8_encode(cps[k], utf8);
+        }
+        st = pt_buf_append(b, (const char *)utf8, ulen);
+        if (st != HBI_OK) {
+            hbi_free(a, cps);
+            return st;
+        }
+    }
+
+    hbi_free(a, cps);
+    return HBI_OK;
+}
+
 static hbi_status apply_normalizer_step(const hbi_hf_pipeline_step *step, pt_dyn_buf *b) {
     if (!step) {
         return HBI_OK;
     }
     switch (step->kind) {
     case HBI_HF_STEP_NONE:
-    case HBI_HF_STEP_NFC:
         return HBI_OK;
+
+    case HBI_HF_STEP_NFC:
+        return apply_nfc(b);
 
     case HBI_HF_STEP_SEQUENCE:
         for (size_t i = 0; i < step->num_children; i++) {
@@ -577,7 +749,8 @@ static hbi_status on_pretok_chunk(const char *chunk, size_t len, void *ud) {
 
 static hbi_status apply_metaspace_and_emit(const hbi_hf_tokenizer_spec *spec,
                                            const hbi_hf_pipeline_step *step, const char *text,
-                                           size_t len, encode_chunk_ctx *ectx) {
+                                           size_t len, encode_chunk_ctx *ectx,
+                                           hbi_pretok_chunk_fn next_cb, void *next_ud) {
     if (len == 0u) {
         return HBI_OK;
     }
@@ -606,14 +779,14 @@ static hbi_status apply_metaspace_and_emit(const hbi_hf_tokenizer_spec *spec,
 
     if (st == HBI_OK) {
         if (!step->split_flag) {
-            st = on_pretok_chunk(b.data, b.len, ectx);
+            st = next_cb(b.data, b.len, next_ud);
         } else {
             size_t chunk_start = 0u;
             size_t i = 0u;
             while (i < b.len) {
                 if (i > chunk_start && i + rep_len <= b.len &&
                     memcmp(b.data + i, rep, rep_len) == 0) {
-                    st = on_pretok_chunk(b.data + chunk_start, i - chunk_start, ectx);
+                    st = next_cb(b.data + chunk_start, i - chunk_start, next_ud);
                     if (st != HBI_OK) {
                         break;
                     }
@@ -624,7 +797,7 @@ static hbi_status apply_metaspace_and_emit(const hbi_hf_tokenizer_spec *spec,
                 }
             }
             if (st == HBI_OK && chunk_start < b.len) {
-                st = on_pretok_chunk(b.data + chunk_start, b.len - chunk_start, ectx);
+                st = next_cb(b.data + chunk_start, b.len - chunk_start, next_ud);
             }
         }
     }
@@ -633,18 +806,97 @@ static hbi_status apply_metaspace_and_emit(const hbi_hf_tokenizer_spec *spec,
     return st;
 }
 
-static hbi_status encode_segment_with_step(const hbi_hf_tokenizer_spec *spec,
-                                           const hbi_hf_pipeline_step *step, const char *text,
-                                           size_t len, encode_chunk_ctx *ectx) {
+static hbi_status apply_digits_emit(const hbi_hf_pipeline_step *step, const char *text, size_t len,
+                                    hbi_pretok_chunk_fn next_cb, void *next_ud) {
+    size_t pos = 0u;
+    while (pos < len) {
+        decoded_cp d = next_cp(text, len, pos);
+        if (cp_is_number(d)) {
+            if (step->individual_digits) {
+                size_t clen = d.bytes > 0u ? d.bytes : 1u;
+                hbi_status st = next_cb(text + pos, clen, next_ud);
+                if (st != HBI_OK) {
+                    return st;
+                }
+                pos += clen;
+            } else {
+                size_t start = pos;
+                pos += d.bytes > 0u ? d.bytes : 1u;
+                while (pos < len) {
+                    decoded_cp nx = next_cp(text, len, pos);
+                    if (!cp_is_number(nx)) {
+                        break;
+                    }
+                    pos += nx.bytes > 0u ? nx.bytes : 1u;
+                }
+                hbi_status st = next_cb(text + start, pos - start, next_ud);
+                if (st != HBI_OK) {
+                    return st;
+                }
+            }
+        } else {
+            size_t start = pos;
+            pos += d.bytes > 0u ? d.bytes : 1u;
+            while (pos < len) {
+                decoded_cp nx = next_cp(text, len, pos);
+                if (cp_is_number(nx)) {
+                    break;
+                }
+                pos += nx.bytes > 0u ? nx.bytes : 1u;
+            }
+            hbi_status st = next_cb(text + start, pos - start, next_ud);
+            if (st != HBI_OK) {
+                return st;
+            }
+        }
+    }
+    return HBI_OK;
+}
+
+static hbi_status run_pretok_step_emit(const hbi_hf_tokenizer_spec *spec,
+                                       const hbi_hf_pipeline_step *step, const char *text,
+                                       size_t len, encode_chunk_ctx *ectx,
+                                       hbi_pretok_chunk_fn next_cb, void *next_ud);
+
+typedef struct seq_chain_ctx {
+    const hbi_hf_tokenizer_spec *spec;
+    const hbi_hf_pipeline_step *steps;
+    size_t count;
+    size_t idx;
+    encode_chunk_ctx *ectx;
+    hbi_pretok_chunk_fn final_cb;
+    void *final_ud;
+} seq_chain_ctx;
+
+static hbi_status on_seq_chain_chunk(const char *chunk, size_t len, void *ud) {
+    seq_chain_ctx *sc = (seq_chain_ctx *)ud;
+    if (sc->idx + 1u >= sc->count) {
+        return sc->final_cb(chunk, len, sc->final_ud);
+    }
+    seq_chain_ctx next_sc = *sc;
+    next_sc.idx = sc->idx + 1u;
+    hbi_pretok_chunk_fn cb =
+        (next_sc.idx + 1u >= next_sc.count) ? sc->final_cb : on_seq_chain_chunk;
+    void *cb_ud = (next_sc.idx + 1u >= next_sc.count) ? sc->final_ud : (void *)&next_sc;
+    return run_pretok_step_emit(sc->spec, &sc->steps[next_sc.idx], chunk, len, sc->ectx, cb, cb_ud);
+}
+
+static hbi_status run_pretok_step_emit(const hbi_hf_tokenizer_spec *spec,
+                                       const hbi_hf_pipeline_step *step, const char *text,
+                                       size_t len, encode_chunk_ctx *ectx,
+                                       hbi_pretok_chunk_fn next_cb, void *next_ud) {
     if (len == 0u) {
         return HBI_OK;
     }
     switch (step->kind) {
     case HBI_HF_STEP_NONE:
-        return on_pretok_chunk(text, len, ectx);
+        return next_cb(text, len, next_ud);
 
     case HBI_HF_STEP_METASPACE:
-        return apply_metaspace_and_emit(spec, step, text, len, ectx);
+        return apply_metaspace_and_emit(spec, step, text, len, ectx, next_cb, next_ud);
+
+    case HBI_HF_STEP_DIGITS:
+        return apply_digits_emit(step, text, len, next_cb, next_ud);
 
     case HBI_HF_STEP_BYTE_LEVEL: {
         const char *in_ptr = text;
@@ -663,10 +915,9 @@ static hbi_status encode_segment_with_step(const hbi_hf_tokenizer_spec *spec,
         }
         hbi_status st;
         if (step->use_regex) {
-            st = hbi_pretok_split_pattern(HBI_HF_PAT_GPT2, NULL, in_ptr, in_len, on_pretok_chunk,
-                                          ectx);
+            st = hbi_pretok_split_pattern(HBI_HF_PAT_GPT2, NULL, in_ptr, in_len, next_cb, next_ud);
         } else {
-            st = on_pretok_chunk(in_ptr, in_len, ectx);
+            st = next_cb(in_ptr, in_len, next_ud);
         }
         if (prefixed) {
             hbi_free(spec->allocator, prefixed);
@@ -675,69 +926,28 @@ static hbi_status encode_segment_with_step(const hbi_hf_tokenizer_spec *spec,
     }
 
     case HBI_HF_STEP_SPLIT:
-        return hbi_pretok_split_pattern(step->pattern_id, step->pattern, text, len, on_pretok_chunk,
-                                        ectx);
+        return hbi_pretok_split_pattern(step->pattern_id, step->pattern, text, len, next_cb,
+                                        next_ud);
 
     case HBI_HF_STEP_SEQUENCE: {
-        bool add_prefix = false;
-        bool has_split = false;
-        const hbi_hf_pipeline_step *split_step = NULL;
-        const hbi_hf_pipeline_step *metaspace_step = NULL;
-        bool bl_use_regex = false;
-
-        for (size_t i = 0; i < step->num_children; i++) {
-            const hbi_hf_pipeline_step *c = &step->children[i];
-            if (c->kind == HBI_HF_STEP_BYTE_LEVEL) {
-                if (c->add_prefix_space) {
-                    add_prefix = true;
-                }
-                if (c->use_regex && !has_split) {
-                    bl_use_regex = true;
-                }
-            } else if (c->kind == HBI_HF_STEP_SPLIT) {
-                has_split = true;
-                split_step = c;
-            } else if (c->kind == HBI_HF_STEP_METASPACE) {
-                metaspace_step = c;
-            } else if (c->kind != HBI_HF_STEP_NONE) {
-                return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
-                                   "pretok: unsupported step inside Sequence");
-            }
+        if (step->num_children == 0u) {
+            return next_cb(text, len, next_ud);
         }
-
-        if (metaspace_step && !has_split) {
-            return apply_metaspace_and_emit(spec, metaspace_step, text, len, ectx);
+        if (step->num_children == 1u) {
+            return run_pretok_step_emit(spec, &step->children[0], text, len, ectx, next_cb,
+                                        next_ud);
         }
-
-        const char *in_ptr = text;
-        size_t in_len = len;
-        char *prefixed = NULL;
-        if (add_prefix && text[0] != ' ') {
-            prefixed = (char *)hbi_alloc(spec->allocator, len + 2u, 0, HBI_MEM_SCRATCH);
-            if (!prefixed) {
-                return HBI_ERR_SET(HBI_ERR_OOM, 0, "pretok: seq add_prefix_space OOM");
-            }
-            prefixed[0] = ' ';
-            memcpy(prefixed + 1u, text, len);
-            prefixed[len + 1u] = '\0';
-            in_ptr = prefixed;
-            in_len = len + 1u;
-        }
-
-        hbi_status st;
-        if (has_split) {
-            st = hbi_pretok_split_pattern(split_step->pattern_id, split_step->pattern, in_ptr,
-                                          in_len, on_pretok_chunk, ectx);
-        } else if (bl_use_regex) {
-            st = hbi_pretok_split_pattern(HBI_HF_PAT_GPT2, NULL, in_ptr, in_len, on_pretok_chunk,
-                                          ectx);
-        } else {
-            st = on_pretok_chunk(in_ptr, in_len, ectx);
-        }
-        if (prefixed) {
-            hbi_free(spec->allocator, prefixed);
-        }
-        return st;
+        seq_chain_ctx sc = {
+            .spec = spec,
+            .steps = step->children,
+            .count = step->num_children,
+            .idx = 0u,
+            .ectx = ectx,
+            .final_cb = next_cb,
+            .final_ud = next_ud,
+        };
+        return run_pretok_step_emit(spec, &step->children[0], text, len, ectx, on_seq_chain_chunk,
+                                    &sc);
     }
 
     default:
@@ -755,7 +965,7 @@ static hbi_status encode_plain_segment(const hbi_hf_tokenizer_spec *spec, const 
     pt_dyn_buf nbuf;
     bool used_nbuf = false;
 
-    if (spec->normalizer.kind != HBI_HF_STEP_NONE && spec->normalizer.kind != HBI_HF_STEP_NFC) {
+    if (spec->normalizer.kind != HBI_HF_STEP_NONE) {
         pt_buf_init(&nbuf, spec->allocator);
         used_nbuf = true;
         hbi_status st = pt_buf_append(&nbuf, text, len);
@@ -770,7 +980,8 @@ static hbi_status encode_plain_segment(const hbi_hf_tokenizer_spec *spec, const 
         norm_len = nbuf.len;
     }
 
-    hbi_status st = encode_segment_with_step(spec, &spec->pre_tokenizer, norm_ptr, norm_len, ectx);
+    hbi_status st = run_pretok_step_emit(spec, &spec->pre_tokenizer, norm_ptr, norm_len, ectx,
+                                         on_pretok_chunk, ectx);
     ectx->first_segment = false;
     if (used_nbuf) {
         pt_buf_free(&nbuf);

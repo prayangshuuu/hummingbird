@@ -30,7 +30,8 @@ typedef enum hbi_hf_step_kind {
     HBI_HF_STEP_REPLACE,
     HBI_HF_STEP_BYTE_FALLBACK,
     HBI_HF_STEP_FUSE,
-    HBI_HF_STEP_STRIP
+    HBI_HF_STEP_STRIP,
+    HBI_HF_STEP_DIGITS
 } hbi_hf_step_kind;
 
 typedef enum hbi_hf_split_pattern_id {
@@ -78,6 +79,9 @@ typedef struct hbi_hf_pipeline_step {
     char *strip_content;
     uint32_t strip_start;
     uint32_t strip_stop;
+
+    /* Digits options */
+    bool individual_digits;
 
     /* Sequence options */
     struct hbi_hf_pipeline_step *children;

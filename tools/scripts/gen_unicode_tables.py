@@ -135,6 +135,149 @@ def generate_c_source() -> str:
             ]
         )
 
+    # NFC tables (excluding algorithmic Hangul syllables 0xAC00..0xD7A3).
+    ccc_list: list[tuple[int, int]] = []
+    decomp_list: list[tuple[int, int, int]] = []
+    comp_list: list[tuple[int, int, int]] = []
+    ccc_map: dict[int, int] = {}
+
+    for cp in range(0x110000):
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        c = chr(cp)
+        comb = unicodedata.combining(c)
+        if comb:
+            ccc_list.append((cp, comb))
+            ccc_map[cp] = comb
+
+    for cp in range(0x110000):
+        if 0xD800 <= cp <= 0xDFFF or (0xAC00 <= cp <= 0xD7A3):
+            continue
+        c = chr(cp)
+        d = unicodedata.decomposition(c)
+        if d and not d.startswith("<"):
+            ps = [int(x, 16) for x in d.split()]
+            if len(ps) == 1:
+                decomp_list.append((cp, ps[0], 0))
+            elif len(ps) == 2:
+                decomp_list.append((cp, ps[0], ps[1]))
+                if (
+                    unicodedata.normalize("NFC", chr(ps[0]) + chr(ps[1])) == c
+                    and ccc_map.get(ps[0], 0) == 0
+                ):
+                    comp_list.append((ps[0], ps[1], cp))
+            else:
+                raise RuntimeError(f"Unexpected non-Hangul decomposition length for {hex(cp)}: {ps}")
+
+    comp_list.sort(key=lambda item: (item[0] << 32) | item[1])
+
+    def pack_lines(items: list[str]) -> list[str]:
+        out_lines: list[str] = []
+        cur = "   "
+        for it in items:
+            if len(cur) > 3 and len(cur) + 1 + len(it) > 100:
+                out_lines.append(cur)
+                cur = "   "
+            cur += " " + it
+        if len(cur) > 3:
+            out_lines.append(cur)
+        return out_lines
+
+    parts.extend(
+        [
+            "typedef struct hbi_unicode_ccc_entry {",
+            "    uint32_t cp;",
+            "    uint8_t ccc;",
+            "} hbi_unicode_ccc_entry;",
+            "",
+            "typedef struct hbi_unicode_decomp_entry {",
+            "    uint32_t cp;",
+            "    uint32_t c1;",
+            "    uint32_t c2;",
+            "} hbi_unicode_decomp_entry;",
+            "",
+            "typedef struct hbi_unicode_comp_entry {",
+            "    uint64_t pair;",
+            "    uint32_t composed;",
+            "} hbi_unicode_comp_entry;",
+            "",
+            "/* clang-format off */",
+            "static const hbi_unicode_ccc_entry k_nfc_ccc[] = {",
+        ]
+    )
+    parts.extend(pack_lines([f"{{0x{cp:06X}u, {cb}u}}," for cp, cb in ccc_list]))
+    parts.extend(["};", "", "static const hbi_unicode_decomp_entry k_nfc_decomp[] = {"])
+    parts.extend(
+        pack_lines([f"{{0x{cp:06X}u, 0x{c1:06X}u, 0x{c2:06X}u}}," for cp, c1, c2 in decomp_list])
+    )
+    parts.extend(["};", "", "static const hbi_unicode_comp_entry k_nfc_comp[] = {"])
+    parts.extend(
+        pack_lines(
+            [f"{{0x{((c1 << 32) | c2):012X}ULL, 0x{comp:06X}u}}," for c1, c2, comp in comp_list]
+        )
+    )
+    parts.extend(
+        [
+            "};",
+            "/* clang-format on */",
+            "",
+            "uint8_t hbi_unicode_ccc(uint32_t cp) {",
+            "    size_t lo = 0u;",
+            "    size_t hi = sizeof(k_nfc_ccc) / sizeof(k_nfc_ccc[0]);",
+            "    while (lo < hi) {",
+            "        size_t mid = lo + (hi - lo) / 2u;",
+            "        if (cp < k_nfc_ccc[mid].cp) {",
+            "            hi = mid;",
+            "        } else if (cp > k_nfc_ccc[mid].cp) {",
+            "            lo = mid + 1u;",
+            "        } else {",
+            "            return k_nfc_ccc[mid].ccc;",
+            "        }",
+            "    }",
+            "    return 0u;",
+            "}",
+            "",
+            "uint32_t hbi_unicode_canonical_decomp(uint32_t cp, uint32_t out[2]) {",
+            "    size_t lo = 0u;",
+            "    size_t hi = sizeof(k_nfc_decomp) / sizeof(k_nfc_decomp[0]);",
+            "    while (lo < hi) {",
+            "        size_t mid = lo + (hi - lo) / 2u;",
+            "        if (cp < k_nfc_decomp[mid].cp) {",
+            "            hi = mid;",
+            "        } else if (cp > k_nfc_decomp[mid].cp) {",
+            "            lo = mid + 1u;",
+            "        } else {",
+            "            out[0] = k_nfc_decomp[mid].c1;",
+            "            if (k_nfc_decomp[mid].c2 != 0u) {",
+            "                out[1] = k_nfc_decomp[mid].c2;",
+            "                return 2u;",
+            "            }",
+            "            return 1u;",
+            "        }",
+            "    }",
+            "    return 0u;",
+            "}",
+            "",
+            "uint32_t hbi_unicode_canonical_comp(uint32_t c1, uint32_t c2) {",
+            "    uint64_t key = ((uint64_t)c1 << 32u) | (uint64_t)c2;",
+            "    size_t lo = 0u;",
+            "    size_t hi = sizeof(k_nfc_comp) / sizeof(k_nfc_comp[0]);",
+            "    while (lo < hi) {",
+            "        size_t mid = lo + (hi - lo) / 2u;",
+            "        if (key < k_nfc_comp[mid].pair) {",
+            "            hi = mid;",
+            "        } else if (key > k_nfc_comp[mid].pair) {",
+            "            lo = mid + 1u;",
+            "        } else {",
+            "            return k_nfc_comp[mid].composed;",
+            "        }",
+            "    }",
+            "    return 0u;",
+            "}",
+            "",
+        ]
+    )
+
     return "\n".join(parts)
 
 

@@ -317,6 +317,11 @@ static hbi_status parse_pipeline_step(hbi_allocator *a, const hbi_json_value *no
         }
         return HBI_OK;
     }
+    if (strcmp(type, "Digits") == 0) {
+        out->kind = HBI_HF_STEP_DIGITS;
+        out->individual_digits = json_get_bool_default(node, "individual_digits", false);
+        return HBI_OK;
+    }
 
     return HBI_ERR_SETF(HBI_ERR_UNSUPPORTED, 0, "tokenizer_hf: unsupported %s type '%s'", role,
                         type);

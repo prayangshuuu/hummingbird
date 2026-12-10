@@ -1422,6 +1422,115 @@ static void test_streaming_decode_and_encode_options(void) {
     hbi_hf_tokenizer_spec_destroy(spm_spec);
 }
 
+static void write_bytelevel_test_json(const char *path, const char *norm_json,
+                                      const char *pretok_json, const char *extra_vocab,
+                                      const char *merges_json) {
+    FILE *f = fopen(path, "wb");
+    HBI_CHECK(f != NULL);
+    fprintf(f,
+            "{\"added_tokens\":[],"
+            "\"normalizer\":%s,"
+            "\"pre_tokenizer\":%s,"
+            "\"post_processor\":null,"
+            "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,"
+            "\"trim_offsets\":true,\"use_regex\":false},"
+            "\"model\":{\"type\":\"BPE\",\"vocab\":{",
+            norm_json, pretok_json);
+    for (int b = 0; b < 256; b++) {
+        uint16_t cp = 0;
+        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)) {
+            cp = (uint16_t)b;
+        } else {
+            int n = 0;
+            for (int k = 0; k < b; k++) {
+                if (!((k >= 33 && k <= 126) || (k >= 161 && k <= 172) || (k >= 174 && k <= 255))) {
+                    n++;
+                }
+            }
+            cp = (uint16_t)(256 + n);
+        }
+        char sym[8];
+        if (cp == '"') {
+            snprintf(sym, sizeof(sym), "\\\"");
+        } else if (cp == '\\') {
+            snprintf(sym, sizeof(sym), "\\\\");
+        } else if (cp <= 0x7Fu) {
+            sym[0] = (char)cp;
+            sym[1] = '\0';
+        } else {
+            sym[0] = (char)(0xC0u | (cp >> 6u));
+            sym[1] = (char)(0x80u | (cp & 0x3Fu));
+            sym[2] = '\0';
+        }
+        fprintf(f, "%s\"%s\":%d", b > 0 ? "," : "", sym, b);
+    }
+    if (extra_vocab && extra_vocab[0] != '\0') {
+        fprintf(f, ",%s", extra_vocab);
+    }
+    fprintf(f, "},\"merges\":[%s]}}", merges_json ? merges_json : "");
+    fclose(f);
+}
+
+static void test_nfc_and_digits_pipeline(void) {
+    hbi_allocator *alloc = hbi_allocator_system();
+
+    /* Direct Unicode NFC table checks. */
+    HBI_CHECK_EQ_INT(hbi_unicode_ccc(0x0301u), 230);
+    uint32_t d[2] = {0u, 0u};
+    HBI_CHECK_EQ_INT((int)hbi_unicode_canonical_decomp(0x00E9u, d), 2);
+    HBI_CHECK_EQ_INT((int)d[0], 0x0065);
+    HBI_CHECK_EQ_INT((int)d[1], 0x0301);
+    HBI_CHECK_EQ_INT((int)hbi_unicode_canonical_comp(0x0065u, 0x0301u), 0x00E9);
+
+    /* NFC normalizer: NFD "cafe\u0301" encodes identically to NFC "café". */
+    const char *nfc_path = HB_TEST_TMP_DIR "/tok_nfc_digits.json";
+    write_bytelevel_test_json(
+        nfc_path, "{\"type\":\"NFC\"}",
+        "{\"type\":\"Sequence\",\"pretokenizers\":["
+        "{\"type\":\"Digits\",\"individual_digits\":true},"
+        "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,"
+        "\"use_regex\":true}]}",
+        "\"12\":256,\"\\u00c3\\u00a9\":257", "\"1 2\",\"\\u00c3 \\u00a9\"");
+
+    hbi_hf_tokenizer_spec *spec = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_load(nfc_path, alloc, &spec), HBI_OK);
+    hbi_tokenizer_manager *mgr = NULL;
+    HBI_CHECK_EQ_INT(hbi_tokenizer_hf_manager_create(spec, alloc, &mgr), HBI_OK);
+
+    hbi_token_sequence *seq_nfc = NULL;
+    hbi_token_sequence *seq_nfd = NULL;
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq_nfc, alloc), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_token_sequence_create(&seq_nfd, alloc), HBI_OK);
+
+    const char *s_nfc = "caf\xC3\xA9";
+    const char *s_nfd = "cafe\xCC\x81";
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_manager_encode_with_options(mgr, s_nfc, strlen(s_nfc), false, true, seq_nfc),
+        HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_manager_encode_with_options(mgr, s_nfd, strlen(s_nfd), false, true, seq_nfd),
+        HBI_OK);
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq_nfc),
+                     (int)hbi_token_sequence_count(seq_nfd));
+    for (uint32_t i = 0; i < hbi_token_sequence_count(seq_nfc); i++) {
+        HBI_CHECK_EQ_INT((int)hbi_token_sequence_get(seq_nfc, i),
+                         (int)hbi_token_sequence_get(seq_nfd, i));
+    }
+
+    /* Digits individual_digits=true prevents "1 2" merge across "12". */
+    hbi_token_sequence_clear(seq_nfc);
+    HBI_CHECK_EQ_INT(
+        hbi_tokenizer_manager_encode_with_options(mgr, "a12b", 4u, false, true, seq_nfc), HBI_OK);
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_count(seq_nfc), 4);
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_get(seq_nfc, 1), (int)'1');
+    HBI_CHECK_EQ_INT((int)hbi_token_sequence_get(seq_nfc, 2), (int)'2');
+
+    hbi_token_sequence_destroy(seq_nfc);
+    hbi_token_sequence_destroy(seq_nfd);
+    hbi_tokenizer_manager_destroy(mgr);
+    hbi_hf_tokenizer_spec_destroy(spec);
+}
+
 /* ── main ─────────────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -1493,6 +1602,7 @@ int main(void) {
 
     /* PROMT 19: Streaming UTF-8 decode & encode options. */
     HBI_RUN(test_streaming_decode_and_encode_options);
+    HBI_RUN(test_nfc_and_digits_pipeline);
 
     return HBI_TEST_END();
 }
