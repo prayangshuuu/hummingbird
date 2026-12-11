@@ -194,9 +194,8 @@ static int run_fixture(const char *dir_path) {
 
 int main(void) {
     static const char *const fixtures[] = {
-        "tests/fixtures/tiny_llama",
-        "tests/fixtures/tiny_llama_bf16",
-        "tests/fixtures/tiny_qwen2",
+        "tests/fixtures/tiny_llama",     "tests/fixtures/tiny_llama_bf16",
+        "tests/fixtures/tiny_llama_f16", "tests/fixtures/tiny_qwen2",
         "tests/fixtures/tiny_qwen3",
     };
 

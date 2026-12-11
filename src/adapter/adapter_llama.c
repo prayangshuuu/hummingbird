@@ -126,46 +126,6 @@ static void ref_rope_head(float *x, uint32_t head_dim, uint32_t pos, float theta
     }
 }
 
-static void ref_linear(const hbi_cpu_simd_ops *simd, const float *x, const float *W, float *out,
-                       uint32_t M, uint32_t K) {
-    hbi_dot_f32_fn dot_f32 = simd->dot_f32;
-    for (uint32_t m = 0; m < M; m++) {
-        out[m] = dot_f32(x, W + (size_t)m * K, K);
-    }
-}
-
-typedef struct linear_task_ctx {
-    const hbi_cpu_simd_ops *simd;
-    const float *x;
-    const float *W;
-    float *out;
-    uint32_t K;
-} linear_task_ctx;
-
-static void linear_worker(void *user, size_t start, size_t end, int worker_id) {
-    HB_UNUSED(worker_id);
-    const linear_task_ctx *args = (const linear_task_ctx *)user;
-    hbi_dot_f32_fn dot_f32 = args->simd->dot_f32;
-    const float *x = args->x;
-    const float *W = args->W;
-    float *out = args->out;
-    uint32_t K = args->K;
-    for (size_t m = start; m < end; m++) {
-        out[m] = dot_f32(x, W + m * K, K);
-    }
-}
-
-static void parallel_linear(hbi_cpu_parallel *par, const hbi_cpu_simd_ops *simd, const float *x,
-                            const float *W, float *out, uint32_t M, uint32_t K) {
-    if (!par || hbi_cpu_parallel_threads(par) <= 1) {
-        ref_linear(simd, x, W, out, M, K);
-        return;
-    }
-    size_t align = hbi_cpu_parallel_cacheline_bytes(par) / sizeof(float);
-    linear_task_ctx args = {.simd = simd, .x = x, .W = W, .out = out, .K = K};
-    hbi_cpu_parallel_for(par, M, align, linear_worker, &args);
-}
-
 static void ref_attention_range(const hbi_cpu_simd_ops *simd, const float *q, const float *k,
                                 const float *v, float *out, uint32_t num_q, uint32_t num_kv,
                                 uint32_t head_dim, uint32_t kv_len, float *scores_scratch,
@@ -304,11 +264,21 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
     float eps = ctx->rms_norm_eps;
     float theta = ctx->rope_theta;
 
-    const float *emb_table = (const float *)hbi_tensor_cdata(&ctx->embed_tokens);
+    const void *emb_table = hbi_tensor_cdata(&ctx->embed_tokens);
     if (!emb_table) {
         return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama forward: embed_tokens not bound");
     }
-    memcpy(ctx->scratch_a, emb_table + (size_t)token_id * H, (size_t)H * sizeof(float));
+    if (ctx->embed_tokens.dtype == HBI_DTYPE_FP32) {
+        memcpy(ctx->scratch_a, (const float *)emb_table + (size_t)token_id * H,
+               (size_t)H * sizeof(float));
+    } else {
+        hbi_status emb_st = hbi_quant_dequantize_to_fp32(
+            ctx->embed_tokens.dtype, (const uint16_t *)emb_table + (size_t)token_id * H, H, NULL,
+            ctx->scratch_a);
+        if (emb_st != HBI_OK) {
+            return emb_st;
+        }
+    }
 
     const hbi_kv_page *page = NULL;
     hbi_status st = hbi_kv_context_get_page(ctx->kv_manager, ctx->kv_handle, 0, &page);
@@ -330,24 +300,24 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
         const llama_layer_weights *lw = &ctx->layers[layer];
         const float *in_norm_w = (const float *)hbi_tensor_cdata(&lw->input_norm);
         const float *post_norm_w = (const float *)hbi_tensor_cdata(&lw->post_norm);
-        const float *q_w = (const float *)hbi_tensor_cdata(&lw->q_proj);
-        const float *k_w = (const float *)hbi_tensor_cdata(&lw->k_proj);
-        const float *v_w = (const float *)hbi_tensor_cdata(&lw->v_proj);
-        const float *o_w = (const float *)hbi_tensor_cdata(&lw->o_proj);
-        const float *gate_w = (const float *)hbi_tensor_cdata(&lw->gate_proj);
-        const float *up_w = (const float *)hbi_tensor_cdata(&lw->up_proj);
-        const float *down_w = (const float *)hbi_tensor_cdata(&lw->down_proj);
 
-        if (!in_norm_w || !post_norm_w || !q_w || !k_w || !v_w || !o_w || !gate_w || !up_w ||
-            !down_w) {
+        if (!in_norm_w || !post_norm_w || !hbi_tensor_cdata(&lw->q_proj) ||
+            !hbi_tensor_cdata(&lw->k_proj) || !hbi_tensor_cdata(&lw->v_proj) ||
+            !hbi_tensor_cdata(&lw->o_proj) || !hbi_tensor_cdata(&lw->gate_proj) ||
+            !hbi_tensor_cdata(&lw->up_proj) || !hbi_tensor_cdata(&lw->down_proj)) {
             return HBI_ERR_SETF(HBI_ERR_STATE, 0, "llama forward: layer %u has unbound weights",
                                 layer);
         }
 
         ref_rmsnorm(ctx->scratch_a, in_norm_w, ctx->scratch_b, H, eps);
-        parallel_linear(ctx->parallel, simd, ctx->scratch_b, q_w, ctx->attn_q, QH * HD, H);
-        parallel_linear(ctx->parallel, simd, ctx->scratch_b, k_w, ctx->attn_k, KH * HD, H);
-        parallel_linear(ctx->parallel, simd, ctx->scratch_b, v_w, ctx->attn_v, KH * HD, H);
+        if ((st = hbi_cpu_matvec(ctx->parallel, simd, &lw->q_proj, ctx->scratch_b, ctx->attn_q)) !=
+                HBI_OK ||
+            (st = hbi_cpu_matvec(ctx->parallel, simd, &lw->k_proj, ctx->scratch_b, ctx->attn_k)) !=
+                HBI_OK ||
+            (st = hbi_cpu_matvec(ctx->parallel, simd, &lw->v_proj, ctx->scratch_b, ctx->attn_v)) !=
+                HBI_OK) {
+            return st;
+        }
 
         if (ctx->has_qkv_bias) {
             const float *qb = (const float *)hbi_tensor_cdata(&lw->q_bias);
@@ -398,17 +368,27 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
 
         parallel_attention(ctx, simd, ctx->attn_q, k_cache, v_cache, ctx->attn_out, QH, KH, HD,
                            kv_len);
-        parallel_linear(ctx->parallel, simd, ctx->attn_out, o_w, ctx->scratch_b, H, QH * HD);
+        st = hbi_cpu_matvec(ctx->parallel, simd, &lw->o_proj, ctx->attn_out, ctx->scratch_b);
+        if (st != HBI_OK) {
+            return st;
+        }
 
         for (uint32_t i = 0; i < H; i++) {
             ctx->scratch_a[i] += ctx->scratch_b[i];
         }
 
         ref_rmsnorm(ctx->scratch_a, post_norm_w, ctx->scratch_b, H, eps);
-        parallel_linear(ctx->parallel, simd, ctx->scratch_b, gate_w, ctx->scratch_c, IS, H);
-        parallel_linear(ctx->parallel, simd, ctx->scratch_b, up_w, ctx->scratch_d, IS, H);
+        if ((st = hbi_cpu_matvec(ctx->parallel, simd, &lw->gate_proj, ctx->scratch_b,
+                                 ctx->scratch_c)) != HBI_OK ||
+            (st = hbi_cpu_matvec(ctx->parallel, simd, &lw->up_proj, ctx->scratch_b,
+                                 ctx->scratch_d)) != HBI_OK) {
+            return st;
+        }
         parallel_swiglu(ctx->parallel, ctx->scratch_c, ctx->scratch_d, IS);
-        parallel_linear(ctx->parallel, simd, ctx->scratch_c, down_w, ctx->scratch_b, H, IS);
+        st = hbi_cpu_matvec(ctx->parallel, simd, &lw->down_proj, ctx->scratch_c, ctx->scratch_b);
+        if (st != HBI_OK) {
+            return st;
+        }
 
         for (uint32_t i = 0; i < H; i++) {
             ctx->scratch_a[i] += ctx->scratch_b[i];
@@ -421,16 +401,14 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
     }
     ref_rmsnorm(ctx->scratch_a, final_norm_w, ctx->scratch_b, H, eps);
 
-    const float *lm_head_w = (const float *)hbi_tensor_cdata(&ctx->lm_head);
-    if (!lm_head_w && (ctx->tied_embeddings || ctx->tie_word_embeddings)) {
-        lm_head_w = emb_table;
+    const hbi_tensor *lm_head_t = &ctx->lm_head;
+    if (!hbi_tensor_cdata(lm_head_t) && (ctx->tied_embeddings || ctx->tie_word_embeddings)) {
+        lm_head_t = &ctx->embed_tokens;
     }
-    if (!lm_head_w) {
+    if (!hbi_tensor_cdata(lm_head_t)) {
         return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama forward: lm_head not bound");
     }
-    parallel_linear(ctx->parallel, simd, ctx->scratch_b, lm_head_w, ctx->logits, ctx->vocab_size,
-                    H);
-    return HBI_OK;
+    return hbi_cpu_matvec(ctx->parallel, simd, lm_head_t, ctx->scratch_b, ctx->logits);
 }
 
 /* ── Vtable implementation ───────────────────────────────────────────────── */
@@ -970,7 +948,7 @@ static void llama_destroy_context(const hbi_model_adapter *self, hbi_model_conte
 
 static hbi_status bind_one_tensor(llama_context *ctx, const hbi_load_session *s,
                                   const hbi_tensor_entry *e, const hbi_shape *expected,
-                                  hbi_tensor *dst, uint64_t *borrowed_bytes,
+                                  bool keep_native_dtype, hbi_tensor *dst, uint64_t *borrowed_bytes,
                                   uint64_t *owned_bytes) {
     hbi_status st = check_entry_shape(e, expected);
     if (st != HBI_OK) {
@@ -1015,16 +993,16 @@ static hbi_status bind_one_tensor(llama_context *ctx, const hbi_load_session *s,
         return st;
     }
 
-    if (e->dtype == HBI_DTYPE_FP32) {
-        size_t align = hbi_dtype_align(HBI_DTYPE_FP32);
-        if (!scratch_raw && (align == 0 || ((uintptr_t)raw_ptr % align) == 0)) {
-            st = hbi_tensor_wrap_readonly(dst, HBI_DTYPE_FP32, &e->shape, raw_ptr, packed_need);
+    if (keep_native_dtype || e->dtype == HBI_DTYPE_FP32) {
+        size_t align = hbi_dtype_align(e->dtype);
+        if (!scratch_raw && (align == 0u || ((uintptr_t)raw_ptr % align) == 0u)) {
+            st = hbi_tensor_wrap_readonly(dst, e->dtype, &e->shape, raw_ptr, packed_need);
             if (st == HBI_OK) {
                 *borrowed_bytes += packed_need;
             }
             return st;
         }
-        st = hbi_tensor_alloc(dst, HBI_DTYPE_FP32, &e->shape);
+        st = hbi_tensor_alloc(dst, e->dtype, &e->shape);
         if (st == HBI_OK) {
             memcpy(dst->data, raw_ptr, packed_need);
             *owned_bytes += dst->nbytes;
@@ -1033,6 +1011,7 @@ static hbi_status bind_one_tensor(llama_context *ctx, const hbi_load_session *s,
         return st;
     }
 
+    /* Small 1D norms/biases: decode BF16/FP16 to FP32 once at load. */
     st = hbi_tensor_alloc(dst, HBI_DTYPE_FP32, &e->shape);
     if (st != HBI_OK) {
         hbi_free(ctx->allocator, scratch_raw);
@@ -1107,10 +1086,10 @@ static hbi_status llama_bind_weights(hbi_model_context *fctx, const hbi_load_ses
     hbi_shape s_norm = {.rank = 1, .dims = {(int64_t)ctx->hidden_size}};
 
     if ((st = require_tensor(m, "model.embed_tokens.weight", &e)) != HBI_OK ||
-        (st = bind_one_tensor(ctx, s, e, &s_embed, &ctx->embed_tokens, &borrowed_bytes,
+        (st = bind_one_tensor(ctx, s, e, &s_embed, true, &ctx->embed_tokens, &borrowed_bytes,
                               &owned_bytes)) != HBI_OK ||
         (st = require_tensor(m, "model.norm.weight", &e)) != HBI_OK ||
-        (st = bind_one_tensor(ctx, s, e, &s_norm, &ctx->final_norm, &borrowed_bytes,
+        (st = bind_one_tensor(ctx, s, e, &s_norm, false, &ctx->final_norm, &borrowed_bytes,
                               &owned_bytes)) != HBI_OK) {
         free_bound_weights(ctx);
         return st;
@@ -1119,16 +1098,17 @@ static hbi_status llama_bind_weights(hbi_model_context *fctx, const hbi_load_ses
     bool tied_embeddings = false;
     e = hbi_model_manifest_find(m, "lm_head.weight");
     if (e) {
-        st = bind_one_tensor(ctx, s, e, &s_embed, &ctx->lm_head, &borrowed_bytes, &owned_bytes);
+        st = bind_one_tensor(ctx, s, e, &s_embed, true, &ctx->lm_head, &borrowed_bytes,
+                             &owned_bytes);
         if (st != HBI_OK) {
             free_bound_weights(ctx);
             return st;
         }
         tied_embeddings = false;
     } else if (ctx->tie_word_embeddings) {
-        st = hbi_tensor_wrap_readonly(&ctx->lm_head, HBI_DTYPE_FP32, &ctx->embed_tokens.shape,
-                                      hbi_tensor_cdata(&ctx->embed_tokens),
-                                      ctx->embed_tokens.nbytes);
+        st = hbi_tensor_wrap_readonly(
+            &ctx->lm_head, ctx->embed_tokens.dtype, &ctx->embed_tokens.shape,
+            hbi_tensor_cdata(&ctx->embed_tokens), ctx->embed_tokens.nbytes);
         if (st != HBI_OK) {
             free_bound_weights(ctx);
             return st;
@@ -1162,7 +1142,9 @@ static hbi_status llama_bind_weights(hbi_model_context *fctx, const hbi_load_ses
             hbi_shape expected = {.rank = req_specs[i].rank,
                                   .dims = {req_specs[i].dim0, req_specs[i].dim1}};
             hbi_tensor *dst = (hbi_tensor *)(lw_base + req_specs[i].offset);
-            st = bind_one_tensor(ctx, s, e, &expected, dst, &borrowed_bytes, &owned_bytes);
+            bool keep_native = (req_specs[i].rank == 2u);
+            st = bind_one_tensor(ctx, s, e, &expected, keep_native, dst, &borrowed_bytes,
+                                 &owned_bytes);
             if (st != HBI_OK) {
                 free_bound_weights(ctx);
                 return st;
@@ -1180,7 +1162,7 @@ static hbi_status llama_bind_weights(hbi_model_context *fctx, const hbi_load_ses
             hbi_shape expected = {.rank = opt_specs[i].rank,
                                   .dims = {opt_specs[i].dim0, opt_specs[i].dim1}};
             hbi_tensor *dst = (hbi_tensor *)(lw_base + opt_specs[i].offset);
-            st = bind_one_tensor(ctx, s, e, &expected, dst, &borrowed_bytes, &owned_bytes);
+            st = bind_one_tensor(ctx, s, e, &expected, false, dst, &borrowed_bytes, &owned_bytes);
             if (st != HBI_OK) {
                 free_bound_weights(ctx);
                 return st;

@@ -261,27 +261,61 @@ static void test_bind_weights_tiny_llama_bf16(void) {
     hbi_model_context *ctx = NULL;
     init_and_bind_dir("tests/fixtures/tiny_llama_bf16", &session, &adapter, &ctx);
 
-    HBI_CHECK_EQ_INT((int)ctx->stats.bound_borrowed_bytes, 0);
+    HBI_CHECK(ctx->stats.bound_borrowed_bytes > 0);
     HBI_CHECK(ctx->stats.bound_owned_bytes > 0);
 
     const hbi_tensor *t_embed = hbi_adapter_llama_get_weight(ctx, "model.embed_tokens.weight");
-    HBI_CHECK(t_embed != NULL);
-    HBI_CHECK_EQ_INT(t_embed->dtype, HBI_DTYPE_FP32);
-    HBI_CHECK_EQ_INT(t_embed->ownership, HBI_TENSOR_OWNED);
+    const hbi_tensor *t_q0 =
+        hbi_adapter_llama_get_weight(ctx, "model.layers.0.self_attn.q_proj.weight");
+    const hbi_tensor *t_norm = hbi_adapter_llama_get_weight(ctx, "model.norm.weight");
+    HBI_CHECK(t_embed != NULL && t_q0 != NULL && t_norm != NULL);
+    HBI_CHECK_EQ_INT(t_embed->dtype, HBI_DTYPE_BF16);
+    HBI_CHECK_EQ_INT(t_embed->ownership, HBI_TENSOR_BORROWED);
+    HBI_CHECK_EQ_INT(t_q0->dtype, HBI_DTYPE_BF16);
+    HBI_CHECK_EQ_INT(t_q0->ownership, HBI_TENSOR_BORROWED);
+    HBI_CHECK_EQ_INT(t_norm->dtype, HBI_DTYPE_FP32);
+    HBI_CHECK_EQ_INT(t_norm->ownership, HBI_TENSOR_OWNED);
 
     const hbi_model_manifest *m = hbi_load_session_manifest(session);
     const hbi_tensor_entry *e_embed = hbi_model_manifest_find(m, "model.embed_tokens.weight");
     HBI_CHECK(e_embed != NULL);
     const void *raw_ptr = NULL;
     HBI_CHECK_EQ_INT(hbi_load_session_tensor_data(session, e_embed, &raw_ptr), HBI_OK);
+    HBI_CHECK(hbi_tensor_cdata(t_embed) == raw_ptr);
 
-    float expected[16];
-    HBI_CHECK_EQ_INT(hbi_quant_dequantize_to_fp32(HBI_DTYPE_BF16, raw_ptr, 16, NULL, expected),
-                     HBI_OK);
-    const float *actual = (const float *)hbi_tensor_cdata(t_embed);
-    for (int i = 0; i < 16; i++) {
-        HBI_CHECK(fabsf(actual[i] - expected[i]) == 0.0f);
-    }
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+    hbi_adapter_registry_clear();
+    hbi_format_handler_registry_clear();
+}
+
+static void test_bind_weights_tiny_llama_f16(void) {
+    hbi_load_session *session = NULL;
+    const hbi_model_adapter *adapter = NULL;
+    hbi_model_context *ctx = NULL;
+    init_and_bind_dir("tests/fixtures/tiny_llama_f16", &session, &adapter, &ctx);
+
+    HBI_CHECK(ctx->stats.bound_borrowed_bytes > 0);
+    HBI_CHECK(ctx->stats.bound_owned_bytes > 0);
+
+    const hbi_tensor *t_embed = hbi_adapter_llama_get_weight(ctx, "model.embed_tokens.weight");
+    const hbi_tensor *t_q0 =
+        hbi_adapter_llama_get_weight(ctx, "model.layers.0.self_attn.q_proj.weight");
+    const hbi_tensor *t_norm = hbi_adapter_llama_get_weight(ctx, "model.norm.weight");
+    HBI_CHECK(t_embed != NULL && t_q0 != NULL && t_norm != NULL);
+    HBI_CHECK_EQ_INT(t_embed->dtype, HBI_DTYPE_FP16);
+    HBI_CHECK_EQ_INT(t_embed->ownership, HBI_TENSOR_BORROWED);
+    HBI_CHECK_EQ_INT(t_q0->dtype, HBI_DTYPE_FP16);
+    HBI_CHECK_EQ_INT(t_q0->ownership, HBI_TENSOR_BORROWED);
+    HBI_CHECK_EQ_INT(t_norm->dtype, HBI_DTYPE_FP32);
+    HBI_CHECK_EQ_INT(t_norm->ownership, HBI_TENSOR_OWNED);
+
+    const hbi_model_manifest *m = hbi_load_session_manifest(session);
+    const hbi_tensor_entry *e_embed = hbi_model_manifest_find(m, "model.embed_tokens.weight");
+    HBI_CHECK(e_embed != NULL);
+    const void *raw_ptr = NULL;
+    HBI_CHECK_EQ_INT(hbi_load_session_tensor_data(session, e_embed, &raw_ptr), HBI_OK);
+    HBI_CHECK(hbi_tensor_cdata(t_embed) == raw_ptr);
 
     adapter->destroy_context(adapter, ctx);
     hbi_model_load_session_destroy(session);
@@ -628,6 +662,8 @@ static void check_fixture_thread_determinism(const char *fixture_dir) {
 
 static void test_thread_determinism_tiny_fixtures(void) {
     check_fixture_thread_determinism("tests/fixtures/tiny_llama");
+    check_fixture_thread_determinism("tests/fixtures/tiny_llama_bf16");
+    check_fixture_thread_determinism("tests/fixtures/tiny_llama_f16");
     check_fixture_thread_determinism("tests/fixtures/tiny_qwen2");
     check_fixture_thread_determinism("tests/fixtures/tiny_qwen3");
 }
@@ -639,6 +675,7 @@ int main(void) {
     HBI_RUN(test_llama_forward_reference);
     HBI_RUN(test_bind_weights_tiny_llama_f32);
     HBI_RUN(test_bind_weights_tiny_llama_bf16);
+    HBI_RUN(test_bind_weights_tiny_llama_f16);
     HBI_RUN(test_bind_weights_errors_and_tied_embeddings);
     HBI_RUN(test_per_layer_kv_isolation_and_bounds);
     HBI_RUN(test_qwen_flags_and_geometry);

@@ -208,9 +208,8 @@ int main(void) {
         const char *dir;
         float tol;
     } fixtures[] = {
-        {"tests/fixtures/tiny_llama", 1e-3f},
-        {"tests/fixtures/tiny_llama_bf16", 2e-2f},
-        {"tests/fixtures/tiny_qwen2", 1e-3f},
+        {"tests/fixtures/tiny_llama", 1e-3f},     {"tests/fixtures/tiny_llama_bf16", 2e-2f},
+        {"tests/fixtures/tiny_llama_f16", 2e-2f}, {"tests/fixtures/tiny_qwen2", 1e-3f},
         {"tests/fixtures/tiny_qwen3", 1e-3f},
     };
 

@@ -69,7 +69,8 @@ typedef enum hbi_cpu_feature_flags {
     HBI_CPU_FEAT_NEON = 1u << 0,
     HBI_CPU_FEAT_AVX2 = 1u << 1,
     HBI_CPU_FEAT_FMA = 1u << 2,
-    HBI_CPU_FEAT_AVX512F = 1u << 3
+    HBI_CPU_FEAT_AVX512F = 1u << 3,
+    HBI_CPU_FEAT_F16C = 1u << 4
 } hbi_cpu_feature_flags;
 
 typedef struct hbi_cpu_info {

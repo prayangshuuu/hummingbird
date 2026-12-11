@@ -239,6 +239,7 @@ static uint32_t detect_cpu_features(void) {
         bool has_osxsave = (ecx & (1u << 27)) != 0u;
         bool has_avx = (ecx & (1u << 28)) != 0u;
         bool has_fma = (ecx & (1u << 12)) != 0u;
+        bool has_f16c = (ecx & (1u << 29)) != 0u;
         uint64_t xcr0 = 0u;
         if (has_osxsave) {
 #if defined(_WIN32)
@@ -253,6 +254,9 @@ static uint32_t detect_cpu_features(void) {
         bool zmm_ok = ymm_ok && ((xcr0 & 0xE0u) == 0xE0u);
         if (ymm_ok && has_fma) {
             feats |= HBI_CPU_FEAT_FMA;
+        }
+        if (ymm_ok && has_f16c) {
+            feats |= HBI_CPU_FEAT_F16C;
         }
         if (ymm_ok && max_leaf >= 7u) {
 #if defined(_WIN32)
