@@ -240,6 +240,35 @@ static void test_bf16_f16_dots_and_matvec(void) {
         HBI_CHECK(memcmp(y_ref, y_par, (size_t)M * sizeof(float)) == 0);
     }
 
+    /* Exercise hbi_cpu_gemm across non-multiple T and dtypes vs hbi_cpu_matvec. */
+    const size_t t_counts[] = {1u, 3u, 4u, 7u, 35u};
+    const size_t max_T = 35u;
+    float *X = (float *)malloc(max_T * (size_t)K * sizeof(float));
+    float *Y_gemm = (float *)malloc(max_T * (size_t)M * sizeof(float));
+    float *Y_mv = (float *)malloc(max_T * (size_t)M * sizeof(float));
+    HBI_CHECK(X && Y_gemm && Y_mv);
+    for (size_t i = 0u; i < max_T * (size_t)K; i++) {
+        X[i] = rand_sym(&rng);
+    }
+    for (size_t ti = 0u; ti < sizeof(t_counts) / sizeof(t_counts[0]); ti++) {
+        size_t T = t_counts[ti];
+        for (size_t mi = 0u; mi < 3u; mi++) {
+            for (size_t t = 0u; t < T; t++) {
+                HBI_CHECK_EQ_INT(
+                    hbi_cpu_matvec(par, ops, mats[mi], X + t * (size_t)K, Y_mv + t * (size_t)M),
+                    HBI_OK);
+            }
+            HBI_CHECK_EQ_INT(hbi_cpu_gemm(par, ops, mats[mi], X, Y_gemm, T), HBI_OK);
+            for (size_t idx = 0u; idx < T * (size_t)M; idx++) {
+                float tol = 1e-4f * fmaxf(1.0f, fabsf(Y_mv[idx]));
+                HBI_CHECK(fabsf(Y_gemm[idx] - Y_mv[idx]) <= tol);
+            }
+        }
+    }
+    free(X);
+    free(Y_gemm);
+    free(Y_mv);
+
     hbi_cpu_parallel_destroy(par);
     free(x);
     free(y_ref);

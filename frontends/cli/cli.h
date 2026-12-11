@@ -42,8 +42,9 @@ int hb_cli_parse_run_args(int argc, char **argv, hb_cli_run_opts *out);
 /* Parse `hb chat` options (argv[0..argc-1] starting after `chat`). */
 int hb_cli_parse_chat_args(int argc, char **argv, hb_cli_chat_opts *out);
 
-/* Execute `hb run` / `hb chat` subcommands. Returns 0=ok, 1=usage, 2=load, 3=generate. */
+/* Execute `hb run` / `hb chat` / `hb bench` subcommands. Returns 0=ok, 1=usage, 2=load, 3=exec. */
 int hb_cmd_run(int argc, char **argv);
 int hb_cmd_chat(int argc, char **argv);
+int hb_cmd_bench(int argc, char **argv);
 
 #endif /* HB_CLI_H */

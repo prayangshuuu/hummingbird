@@ -668,6 +668,209 @@ static void test_thread_determinism_tiny_fixtures(void) {
     check_fixture_thread_determinism("tests/fixtures/tiny_qwen3");
 }
 
+static uint32_t argmax_vec(const float *v, uint32_t n) {
+    uint32_t best = 0u;
+    float best_val = v[0];
+    for (uint32_t i = 1u; i < n; i++) {
+        if (v[i] > best_val) {
+            best_val = v[i];
+            best = i;
+        }
+    }
+    return best;
+}
+
+static void check_batched_vs_sequential(const char *fixture_dir) {
+    hbi_load_session *session = NULL;
+    const hbi_model_adapter *adapter = NULL;
+    hbi_model_context *ctx = NULL;
+    init_and_bind_dir(fixture_dir, &session, &adapter, &ctx);
+
+    uint32_t V = ctx->descriptor.vocab_size;
+    const uint32_t prompt_toks[11] = {1u, 7u, 13u, 4u, 9u, 22u, 3u, 15u, 8u, 11u, 5u};
+    float *seq_logits = (float *)calloc(V, sizeof(float));
+    float *bat_logits = (float *)calloc(V, sizeof(float));
+    float *chk_logits = (float *)calloc(V, sizeof(float));
+    HBI_CHECK(seq_logits && bat_logits && chk_logits);
+
+    HBI_CHECK_EQ_INT(adapter->set_threads(ctx, 4), HBI_OK);
+
+    /* 1. Sequential 1-token-at-a-time prefill + 8 greedy decode steps. */
+    HBI_CHECK_EQ_INT(adapter->reset(ctx), HBI_OK);
+    for (uint32_t i = 0u; i < 11u; i++) {
+        HBI_CHECK_EQ_INT(adapter->forward(ctx, &prompt_toks[i], 1u, i, seq_logits), HBI_OK);
+    }
+    uint32_t seq_gen[8];
+    uint32_t pos = 11u;
+    float *tmp_logits = (float *)calloc(V, sizeof(float));
+    HBI_CHECK(tmp_logits != NULL);
+    memcpy(tmp_logits, seq_logits, (size_t)V * sizeof(float));
+    for (uint32_t g = 0u; g < 8u; g++) {
+        seq_gen[g] = argmax_vec(tmp_logits, V);
+        HBI_CHECK_EQ_INT(adapter->forward(ctx, &seq_gen[g], 1u, pos++, tmp_logits), HBI_OK);
+    }
+
+    /* 2. Batched prefill (n_batch = default) + 8 greedy decode steps. */
+    HBI_CHECK_EQ_INT(adapter->reset(ctx), HBI_OK);
+    HBI_CHECK_EQ_INT(adapter->forward(ctx, prompt_toks, 11u, 0u, bat_logits), HBI_OK);
+    for (uint32_t v = 0u; v < V; v++) {
+        float denom = fmaxf(1.0f, fabsf(seq_logits[v]));
+        float rel_err = fabsf(bat_logits[v] - seq_logits[v]) / denom;
+        HBI_CHECK(rel_err <= 1e-4f);
+    }
+    pos = 11u;
+    memcpy(tmp_logits, bat_logits, (size_t)V * sizeof(float));
+    for (uint32_t g = 0u; g < 8u; g++) {
+        uint32_t tok = argmax_vec(tmp_logits, V);
+        HBI_CHECK_EQ_INT(tok, seq_gen[g]);
+        HBI_CHECK_EQ_INT(adapter->forward(ctx, &tok, 1u, pos++, tmp_logits), HBI_OK);
+    }
+
+    /* 3. Chunked prefill across n_batch boundary (n_batch = 3 on 11 tokens: 3+3+3+2). */
+    HBI_CHECK_EQ_INT(adapter->reset(ctx), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_set_batch_size(ctx, 3u), HBI_OK);
+    HBI_CHECK_EQ_INT(adapter->forward(ctx, prompt_toks, 11u, 0u, chk_logits), HBI_OK);
+    for (uint32_t v = 0u; v < V; v++) {
+        float denom = fmaxf(1.0f, fabsf(bat_logits[v]));
+        float rel_err = fabsf(chk_logits[v] - bat_logits[v]) / denom;
+        HBI_CHECK(rel_err <= 1e-4f);
+    }
+    pos = 11u;
+    memcpy(tmp_logits, chk_logits, (size_t)V * sizeof(float));
+    for (uint32_t g = 0u; g < 8u; g++) {
+        uint32_t tok = argmax_vec(tmp_logits, V);
+        HBI_CHECK_EQ_INT(tok, seq_gen[g]);
+        HBI_CHECK_EQ_INT(adapter->forward(ctx, &tok, 1u, pos++, tmp_logits), HBI_OK);
+    }
+
+    free(tmp_logits);
+    free(seq_logits);
+    free(bat_logits);
+    free(chk_logits);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+    hbi_adapter_registry_clear();
+    hbi_format_handler_registry_clear();
+}
+
+static void test_batched_prefill_and_chunking(void) {
+    check_batched_vs_sequential("tests/fixtures/tiny_llama");
+    check_batched_vs_sequential("tests/fixtures/tiny_llama_bf16");
+    check_batched_vs_sequential("tests/fixtures/tiny_llama_f16");
+    check_batched_vs_sequential("tests/fixtures/tiny_qwen2");
+    check_batched_vs_sequential("tests/fixtures/tiny_qwen3");
+
+    /* Also exercise > 256 tokens (default n_batch=256) on a synthetic 320-ctx model. */
+    hbi_adapter_registry_clear();
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_register(), HBI_OK);
+    const hbi_model_adapter *adapter = hbi_adapter_llama_get();
+
+    hbi_model_metadata *md = NULL;
+    HBI_CHECK_EQ_INT(hbi_model_metadata_create(hbi_allocator_system(), &md), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_model_metadata_set(md, "architecture", "llama"), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_model_metadata_set(md, "hidden_size", "16"), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_model_metadata_set(md, "intermediate_size", "32"), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_model_metadata_set(md, "num_attention_heads", "2"), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_model_metadata_set(md, "num_key_value_heads", "2"), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_model_metadata_set(md, "num_hidden_layers", "1"), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_model_metadata_set(md, "vocab_size", "32"), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_model_metadata_set(md, "max_position_embeddings", "320"), HBI_OK);
+
+    hbi_model_descriptor desc;
+    HBI_CHECK_EQ_INT(adapter->build_descriptor(adapter, md, &desc), HBI_OK);
+    hbi_model_metadata_destroy(md);
+
+    hbi_allocator *alloc = hbi_allocator_system();
+    hbi_model_context *ctx = NULL;
+    HBI_CHECK_EQ_INT(adapter->create_context(adapter, &desc, alloc, &ctx), HBI_OK);
+    HBI_CHECK_EQ_INT(adapter->set_threads(ctx, 2), HBI_OK);
+
+    uint32_t H = 16u, IS = 32u, V = 32u;
+    hbi_shape s_emb = {.rank = 2, .dims = {V, H}};
+    hbi_shape s_norm = {.rank = 1, .dims = {H}};
+    hbi_shape s_hh = {.rank = 2, .dims = {H, H}};
+    hbi_shape s_ih = {.rank = 2, .dims = {IS, H}};
+    hbi_shape s_hi = {.rank = 2, .dims = {H, IS}};
+
+    float *w_emb = allocate_weight(alloc, V * H);
+    float *w_norm = allocate_weight(alloc, H);
+    float *w_head = allocate_weight(alloc, V * H);
+    float *w_in = allocate_weight(alloc, H);
+    float *w_post = allocate_weight(alloc, H);
+    float *w_q = allocate_weight(alloc, H * H);
+    float *w_k = allocate_weight(alloc, H * H);
+    float *w_v = allocate_weight(alloc, H * H);
+    float *w_o = allocate_weight(alloc, H * H);
+    float *w_g = allocate_weight(alloc, IS * H);
+    float *w_u = allocate_weight(alloc, IS * H);
+    float *w_d = allocate_weight(alloc, H * IS);
+
+    HBI_CHECK_EQ_INT(
+        hbi_adapter_llama_bind_weight_raw(ctx, "model.embed_tokens.weight", w_emb, &s_emb), HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(ctx, "model.norm.weight", w_norm, &s_norm),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(ctx, "lm_head.weight", w_head, &s_emb),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(ctx, "model.layers.0.input_layernorm.weight",
+                                                       w_in, &s_norm),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(
+                         ctx, "model.layers.0.post_attention_layernorm.weight", w_post, &s_norm),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(
+                         ctx, "model.layers.0.self_attn.q_proj.weight", w_q, &s_hh),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(
+                         ctx, "model.layers.0.self_attn.k_proj.weight", w_k, &s_hh),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(
+                         ctx, "model.layers.0.self_attn.v_proj.weight", w_v, &s_hh),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(hbi_adapter_llama_bind_weight_raw(
+                         ctx, "model.layers.0.self_attn.o_proj.weight", w_o, &s_hh),
+                     HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_adapter_llama_bind_weight_raw(ctx, "model.layers.0.mlp.gate_proj.weight", w_g, &s_ih),
+        HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_adapter_llama_bind_weight_raw(ctx, "model.layers.0.mlp.up_proj.weight", w_u, &s_ih),
+        HBI_OK);
+    HBI_CHECK_EQ_INT(
+        hbi_adapter_llama_bind_weight_raw(ctx, "model.layers.0.mlp.down_proj.weight", w_d, &s_hi),
+        HBI_OK);
+
+    uint32_t long_toks[280];
+    for (uint32_t i = 0u; i < 280u; i++) {
+        long_toks[i] = (i * 5u + 1u) % V;
+    }
+    float logits_seq[32] = {0};
+    float logits_chunk[32] = {0};
+    for (uint32_t i = 0u; i < 280u; i++) {
+        HBI_CHECK_EQ_INT(adapter->forward(ctx, &long_toks[i], 1u, i, logits_seq), HBI_OK);
+    }
+    HBI_CHECK_EQ_INT(adapter->reset(ctx), HBI_OK);
+    HBI_CHECK_EQ_INT(adapter->forward(ctx, long_toks, 280u, 0u, logits_chunk), HBI_OK);
+    for (uint32_t v = 0u; v < V; v++) {
+        float denom = fmaxf(1.0f, fabsf(logits_seq[v]));
+        HBI_CHECK(fabsf(logits_chunk[v] - logits_seq[v]) / denom <= 1e-4f);
+    }
+
+    hbi_free(alloc, w_emb);
+    hbi_free(alloc, w_norm);
+    hbi_free(alloc, w_head);
+    hbi_free(alloc, w_in);
+    hbi_free(alloc, w_post);
+    hbi_free(alloc, w_q);
+    hbi_free(alloc, w_k);
+    hbi_free(alloc, w_v);
+    hbi_free(alloc, w_o);
+    hbi_free(alloc, w_g);
+    hbi_free(alloc, w_u);
+    hbi_free(alloc, w_d);
+    adapter->destroy_context(adapter, ctx);
+    hbi_adapter_registry_clear();
+}
+
 int main(void) {
     HBI_TEST_BEGIN("adapter_llama");
     HBI_CHECK_EQ_INT(hb_backend_cpu_register(), HBI_OK);
@@ -680,5 +883,6 @@ int main(void) {
     HBI_RUN(test_per_layer_kv_isolation_and_bounds);
     HBI_RUN(test_qwen_flags_and_geometry);
     HBI_RUN(test_thread_determinism_tiny_fixtures);
+    HBI_RUN(test_batched_prefill_and_chunking);
     return HBI_TEST_END();
 }

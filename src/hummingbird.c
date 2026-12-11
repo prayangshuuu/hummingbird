@@ -359,6 +359,8 @@ hb_status hb_model_load(const hb_model_params *p, hb_model **out) {
     m->default_system_prompt = hbi_chat_template_default_system(ct_str);
 
     uint64_t total_params = 0u;
+    hbi_dtype seen_dtype = HBI_DTYPE_INVALID;
+    bool mixed_dtype = false;
     const hbi_model_manifest *manifest = hbi_load_session_manifest(m->load_session);
     if (manifest) {
         for (uint32_t i = 0u; i < hbi_model_manifest_count(manifest); i++) {
@@ -366,6 +368,13 @@ hb_status hb_model_load(const hb_model_params *p, hb_model **out) {
             int64_t numel = 0;
             if (hbi_shape_elem_count(&e->shape, &numel) == HBI_OK && numel > 0) {
                 total_params += (uint64_t)numel;
+            }
+            if (e->shape.rank >= 2u) {
+                if (seen_dtype == HBI_DTYPE_INVALID) {
+                    seen_dtype = e->dtype;
+                } else if (seen_dtype != e->dtype) {
+                    mixed_dtype = true;
+                }
             }
         }
     }
@@ -375,6 +384,15 @@ hb_status hb_model_load(const hb_model_params *p, hb_model **out) {
              arch ? arch : desc.architecture_name);
     snprintf(m->info.chat_template, sizeof(m->info.chat_template), "%s",
              hbi_chat_template_name(m->chat_template));
+    if (mixed_dtype) {
+        snprintf(m->info.dtype, sizeof(m->info.dtype), "mixed");
+    } else if (seen_dtype == HBI_DTYPE_FP32) {
+        snprintf(m->info.dtype, sizeof(m->info.dtype), "f32");
+    } else if (seen_dtype != HBI_DTYPE_INVALID) {
+        snprintf(m->info.dtype, sizeof(m->info.dtype), "%s", hbi_dtype_str(seen_dtype));
+    } else {
+        snprintf(m->info.dtype, sizeof(m->info.dtype), "unknown");
+    }
     m->info.n_params = total_params;
     m->info.ctx_len = desc.max_seq_length;
     m->info.vocab_size = desc.vocab_size;

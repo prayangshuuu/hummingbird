@@ -61,6 +61,11 @@ void hbi_scale_f32_scalar(float *dst, float scale, size_t n);
 hbi_status hbi_cpu_matvec(hbi_cpu_parallel *par, const hbi_cpu_simd_ops *simd, const hbi_tensor *W,
                           const float *x, float *y);
 
+/* Compute Y[T, M] = X[T, K] * W[M, K]^T using cache-blocked GEMM over W
+ * (FP32, BF16, FP16) and row-parallel execution across `par`. */
+hbi_status hbi_cpu_gemm(hbi_cpu_parallel *par, const hbi_cpu_simd_ops *simd, const hbi_tensor *W,
+                        const float *X, float *Y, size_t T);
+
 #ifdef __cplusplus
 }
 #endif

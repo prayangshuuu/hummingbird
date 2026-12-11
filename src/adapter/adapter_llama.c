@@ -27,6 +27,7 @@
 
 #define LLAMA_DEFAULT_EPS 1e-5f
 #define LLAMA_DEFAULT_ROPE_THETA 10000.0f
+#define LLAMA_PREFILL_BATCH_SIZE 256u
 
 typedef struct llama_layer_weights {
     hbi_tensor q_proj;
@@ -79,6 +80,18 @@ typedef struct llama_context {
     float *attn_scores;
     size_t attn_scores_stride;
     float *logits;
+
+    /* Preallocated prefill scratch buffers sized for `batch_cap` (<= 256). */
+    uint32_t batch_cap;
+    uint32_t n_batch;
+    float *batch_x;
+    float *batch_b;
+    float *batch_c;
+    float *batch_d;
+    float *batch_q;
+    float *batch_k;
+    float *batch_v;
+    float *batch_attn_out;
 
     hbi_cpu_parallel *parallel;
     int n_threads;
@@ -239,6 +252,155 @@ static void parallel_swiglu(hbi_cpu_parallel *par, float *c, const float *d, uin
     size_t align = hbi_cpu_parallel_cacheline_bytes(par) / sizeof(float);
     swiglu_task_ctx args = {.c = c, .d = d};
     hbi_cpu_parallel_for(par, n, align, swiglu_worker, &args);
+}
+
+typedef struct rmsnorm_batch_ctx {
+    const float *x;
+    const float *w;
+    float *out;
+    uint32_t H;
+    float eps;
+} rmsnorm_batch_ctx;
+
+static void rmsnorm_batch_worker(void *user, size_t start, size_t end, int worker_id) {
+    HB_UNUSED(worker_id);
+    const rmsnorm_batch_ctx *c = (const rmsnorm_batch_ctx *)user;
+    uint32_t H = c->H;
+    for (size_t i = start; i < end; i++) {
+        ref_rmsnorm(c->x + i * H, c->w, c->out + i * H, H, c->eps);
+    }
+}
+
+static void parallel_rmsnorm_batch(hbi_cpu_parallel *par, const float *x, const float *w,
+                                   float *out, uint32_t t, uint32_t H, float eps) {
+    if (!par || hbi_cpu_parallel_threads(par) <= 1 || t <= 1u) {
+        for (uint32_t i = 0u; i < t; i++) {
+            ref_rmsnorm(x + (size_t)i * H, w, out + (size_t)i * H, H, eps);
+        }
+        return;
+    }
+    rmsnorm_batch_ctx args = {.x = x, .w = w, .out = out, .H = H, .eps = eps};
+    hbi_cpu_parallel_for(par, t, 1u, rmsnorm_batch_worker, &args);
+}
+
+typedef struct attn_batch_ctx {
+    const hbi_cpu_simd_ops *simd;
+    const float *q;
+    const float *k_cache;
+    const float *v_cache;
+    float *out;
+    uint32_t start_pos;
+    uint32_t num_q;
+    uint32_t num_kv;
+    uint32_t head_dim;
+    float *scores_buf;
+    size_t scores_stride;
+} attn_batch_ctx;
+
+static void attn_batch_one(const attn_batch_ctx *c, uint32_t tok_idx, uint32_t qh,
+                           float *scores_scratch) {
+    uint32_t QH = c->num_q;
+    uint32_t KH = c->num_kv;
+    uint32_t HD = c->head_dim;
+    uint32_t q_per_kv = QH / KH;
+    uint32_t kvh = qh / q_per_kv;
+    uint32_t kv_len = c->start_pos + tok_idx + 1u;
+    float scale = 1.0f / sqrtf((float)HD);
+
+    const float *qi = c->q + ((size_t)tok_idx * QH + qh) * HD;
+    float *oi = c->out + ((size_t)tok_idx * QH + qh) * HD;
+    hbi_dot_f32_fn dot_f32 = c->simd->dot_f32;
+    hbi_axpy_f32_fn axpy_f32 = c->simd->axpy_f32;
+
+    float max_score = -1e30f;
+    for (uint32_t t = 0u; t < kv_len; t++) {
+        const float *kt = c->k_cache + ((size_t)t * KH + kvh) * HD;
+        float s = dot_f32(qi, kt, HD) * scale;
+        scores_scratch[t] = s;
+        if (s > max_score) {
+            max_score = s;
+        }
+    }
+
+    float sum = 0.0f;
+    for (uint32_t t = 0u; t < kv_len; t++) {
+        scores_scratch[t] = expf(scores_scratch[t] - max_score);
+        sum += scores_scratch[t];
+    }
+    float inv_sum = 1.0f / sum;
+    for (uint32_t t = 0u; t < kv_len; t++) {
+        scores_scratch[t] *= inv_sum;
+    }
+
+    memset(oi, 0, (size_t)HD * sizeof(float));
+    for (uint32_t t = 0u; t < kv_len; t++) {
+        const float *vt = c->v_cache + ((size_t)t * KH + kvh) * HD;
+        axpy_f32(oi, vt, scores_scratch[t], HD);
+    }
+}
+
+static void attn_batch_worker(void *user, size_t start, size_t end, int worker_id) {
+    const attn_batch_ctx *c = (const attn_batch_ctx *)user;
+    float *scores = c->scores_buf + (size_t)worker_id * c->scores_stride;
+    uint32_t QH = c->num_q;
+    for (size_t idx = start; idx < end; idx++) {
+        uint32_t tok_idx = (uint32_t)(idx / QH);
+        uint32_t qh = (uint32_t)(idx % QH);
+        attn_batch_one(c, tok_idx, qh, scores);
+    }
+}
+
+static void parallel_attention_batch(llama_context *ctx, const hbi_cpu_simd_ops *simd,
+                                     const float *q, const float *k_cache, const float *v_cache,
+                                     float *out, uint32_t t, uint32_t start_pos, uint32_t num_q,
+                                     uint32_t num_kv, uint32_t head_dim) {
+    attn_batch_ctx args = {
+        .simd = simd,
+        .q = q,
+        .k_cache = k_cache,
+        .v_cache = v_cache,
+        .out = out,
+        .start_pos = start_pos,
+        .num_q = num_q,
+        .num_kv = num_kv,
+        .head_dim = head_dim,
+        .scores_buf = ctx->attn_scores,
+        .scores_stride = ctx->attn_scores_stride,
+    };
+    size_t total_heads = (size_t)t * num_q;
+    if (!ctx->parallel || hbi_cpu_parallel_threads(ctx->parallel) <= 1 || total_heads <= 1u) {
+        attn_batch_worker(&args, 0u, total_heads, 0);
+        return;
+    }
+    size_t cache_floats = hbi_cpu_parallel_cacheline_bytes(ctx->parallel) / sizeof(float);
+    size_t align_heads =
+        (head_dim > 0u && head_dim < cache_floats) ? (cache_floats + head_dim - 1u) / head_dim : 1u;
+    hbi_cpu_parallel_for(ctx->parallel, total_heads, align_heads, attn_batch_worker, &args);
+}
+
+typedef struct add_batch_ctx {
+    float *dst;
+    const float *src;
+} add_batch_ctx;
+
+static void add_batch_worker(void *user, size_t start, size_t end, int worker_id) {
+    HB_UNUSED(worker_id);
+    const add_batch_ctx *c = (const add_batch_ctx *)user;
+    for (size_t i = start; i < end; i++) {
+        c->dst[i] += c->src[i];
+    }
+}
+
+static void parallel_add_batch(hbi_cpu_parallel *par, float *dst, const float *src, size_t n) {
+    if (!par || hbi_cpu_parallel_threads(par) <= 1 || n < 4096u) {
+        for (size_t i = 0u; i < n; i++) {
+            dst[i] += src[i];
+        }
+        return;
+    }
+    size_t align = hbi_cpu_parallel_cacheline_bytes(par) / sizeof(float);
+    add_batch_ctx args = {.dst = dst, .src = src};
+    hbi_cpu_parallel_for(par, n, align, add_batch_worker, &args);
 }
 
 /* ── Forward helper (single token) ───────────────────────────────────────── */
@@ -407,6 +569,201 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
     }
     if (!hbi_tensor_cdata(lm_head_t)) {
         return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama forward: lm_head not bound");
+    }
+    return hbi_cpu_matvec(ctx->parallel, simd, lm_head_t, ctx->scratch_b, ctx->logits);
+}
+
+static hbi_status forward_batch_chunk(llama_context *ctx, const uint32_t *tokens, uint32_t t,
+                                      uint32_t start_pos, bool compute_logits) {
+    if (!ctx || !ctx->initialized || !tokens || t == 0u) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "llama forward_batch: invalid args");
+    }
+    if (t > ctx->batch_cap) {
+        return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0, "llama forward_batch: chunk %u > cap %u", t,
+                            ctx->batch_cap);
+    }
+    for (uint32_t i = 0u; i < t; i++) {
+        if (tokens[i] >= ctx->vocab_size) {
+            return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
+                                "llama forward_batch: token_id %u >= vocab_size %u", tokens[i],
+                                ctx->vocab_size);
+        }
+    }
+    if (t > ctx->max_seq || start_pos > ctx->max_seq - t) {
+        return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
+                            "llama forward_batch: start_pos=%u + t=%u > max_seq=%u", start_pos, t,
+                            ctx->max_seq);
+    }
+
+    uint32_t H = ctx->hidden_size;
+    uint32_t QH = ctx->num_q_heads;
+    uint32_t KH = ctx->num_kv_heads;
+    uint32_t HD = ctx->head_dim;
+    uint32_t IS = ctx->intermediate_size;
+    float eps = ctx->rms_norm_eps;
+    float theta = ctx->rope_theta;
+
+    const void *emb_table = hbi_tensor_cdata(&ctx->embed_tokens);
+    if (!emb_table) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama forward_batch: embed_tokens not bound");
+    }
+    for (uint32_t i = 0u; i < t; i++) {
+        float *row_dst = ctx->batch_x + (size_t)i * H;
+        if (ctx->embed_tokens.dtype == HBI_DTYPE_FP32) {
+            memcpy(row_dst, (const float *)emb_table + (size_t)tokens[i] * H,
+                   (size_t)H * sizeof(float));
+        } else {
+            hbi_status est = hbi_quant_dequantize_to_fp32(
+                ctx->embed_tokens.dtype, (const uint16_t *)emb_table + (size_t)tokens[i] * H, H,
+                NULL, row_dst);
+            if (est != HBI_OK) {
+                return est;
+            }
+        }
+    }
+
+    const hbi_kv_page *page = NULL;
+    hbi_status st = hbi_kv_context_get_page(ctx->kv_manager, ctx->kv_handle, 0, &page);
+    if (st != HBI_OK) {
+        return st;
+    }
+
+    float *k_base = (float *)(uintptr_t)hbi_tensor_cdata(&page->k_tensor);
+    float *v_base = (float *)(uintptr_t)hbi_tensor_cdata(&page->v_tensor);
+    if (!k_base || !v_base) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0,
+                           "llama forward_batch: KV cache backing buffer missing");
+    }
+
+    size_t kv_layer_stride = (size_t)ctx->max_seq * KH * HD;
+    const hbi_cpu_simd_ops *simd = hbi_cpu_simd_get();
+    uint32_t q_dim = QH * HD;
+    uint32_t kv_dim = KH * HD;
+
+    for (uint32_t layer = 0u; layer < ctx->num_layers; layer++) {
+        const llama_layer_weights *lw = &ctx->layers[layer];
+        const float *in_norm_w = (const float *)hbi_tensor_cdata(&lw->input_norm);
+        const float *post_norm_w = (const float *)hbi_tensor_cdata(&lw->post_norm);
+
+        if (!in_norm_w || !post_norm_w || !hbi_tensor_cdata(&lw->q_proj) ||
+            !hbi_tensor_cdata(&lw->k_proj) || !hbi_tensor_cdata(&lw->v_proj) ||
+            !hbi_tensor_cdata(&lw->o_proj) || !hbi_tensor_cdata(&lw->gate_proj) ||
+            !hbi_tensor_cdata(&lw->up_proj) || !hbi_tensor_cdata(&lw->down_proj)) {
+            return HBI_ERR_SETF(HBI_ERR_STATE, 0,
+                                "llama forward_batch: layer %u has unbound weights", layer);
+        }
+
+        parallel_rmsnorm_batch(ctx->parallel, ctx->batch_x, in_norm_w, ctx->batch_b, t, H, eps);
+
+        if ((st = hbi_cpu_gemm(ctx->parallel, simd, &lw->q_proj, ctx->batch_b, ctx->batch_q, t)) !=
+                HBI_OK ||
+            (st = hbi_cpu_gemm(ctx->parallel, simd, &lw->k_proj, ctx->batch_b, ctx->batch_k, t)) !=
+                HBI_OK ||
+            (st = hbi_cpu_gemm(ctx->parallel, simd, &lw->v_proj, ctx->batch_b, ctx->batch_v, t)) !=
+                HBI_OK) {
+            return st;
+        }
+
+        if (ctx->has_qkv_bias) {
+            const float *qb = (const float *)hbi_tensor_cdata(&lw->q_bias);
+            const float *kb = (const float *)hbi_tensor_cdata(&lw->k_bias);
+            const float *vb = (const float *)hbi_tensor_cdata(&lw->v_bias);
+            if (!qb || !kb || !vb) {
+                return HBI_ERR_SETF(HBI_ERR_STATE, 0,
+                                    "llama forward_batch: layer %u missing QKV bias", layer);
+            }
+            for (uint32_t tok = 0u; tok < t; tok++) {
+                float *qt = ctx->batch_q + (size_t)tok * q_dim;
+                float *kt = ctx->batch_k + (size_t)tok * kv_dim;
+                float *vt = ctx->batch_v + (size_t)tok * kv_dim;
+                for (uint32_t i = 0u; i < q_dim; i++) {
+                    qt[i] += qb[i];
+                }
+                for (uint32_t i = 0u; i < kv_dim; i++) {
+                    kt[i] += kb[i];
+                    vt[i] += vb[i];
+                }
+            }
+        }
+
+        if (ctx->has_qk_norm) {
+            const float *qn_w = (const float *)hbi_tensor_cdata(&lw->q_norm);
+            const float *kn_w = (const float *)hbi_tensor_cdata(&lw->k_norm);
+            if (!qn_w || !kn_w) {
+                return HBI_ERR_SETF(HBI_ERR_STATE, 0,
+                                    "llama forward_batch: layer %u missing QK norm", layer);
+            }
+            for (uint32_t tok = 0u; tok < t; tok++) {
+                float *qt = ctx->batch_q + (size_t)tok * q_dim;
+                float *kt = ctx->batch_k + (size_t)tok * kv_dim;
+                for (uint32_t h = 0u; h < QH; h++) {
+                    ref_rmsnorm(qt + (size_t)h * HD, qn_w, qt + (size_t)h * HD, HD, eps);
+                }
+                for (uint32_t h = 0u; h < KH; h++) {
+                    ref_rmsnorm(kt + (size_t)h * HD, kn_w, kt + (size_t)h * HD, HD, eps);
+                }
+            }
+        }
+
+        for (uint32_t tok = 0u; tok < t; tok++) {
+            uint32_t pos_i = start_pos + tok;
+            float *qt = ctx->batch_q + (size_t)tok * q_dim;
+            float *kt = ctx->batch_k + (size_t)tok * kv_dim;
+            for (uint32_t h = 0u; h < QH; h++) {
+                ref_rope_head(qt + (size_t)h * HD, HD, pos_i, theta);
+            }
+            for (uint32_t h = 0u; h < KH; h++) {
+                ref_rope_head(kt + (size_t)h * HD, HD, pos_i, theta);
+            }
+        }
+
+        float *k_cache = k_base + (size_t)layer * kv_layer_stride;
+        float *v_cache = v_base + (size_t)layer * kv_layer_stride;
+        size_t kv_pos_offset = (size_t)start_pos * kv_dim;
+        memcpy(k_cache + kv_pos_offset, ctx->batch_k, (size_t)t * kv_dim * sizeof(float));
+        memcpy(v_cache + kv_pos_offset, ctx->batch_v, (size_t)t * kv_dim * sizeof(float));
+
+        parallel_attention_batch(ctx, simd, ctx->batch_q, k_cache, v_cache, ctx->batch_attn_out, t,
+                                 start_pos, QH, KH, HD);
+
+        st = hbi_cpu_gemm(ctx->parallel, simd, &lw->o_proj, ctx->batch_attn_out, ctx->batch_b, t);
+        if (st != HBI_OK) {
+            return st;
+        }
+        parallel_add_batch(ctx->parallel, ctx->batch_x, ctx->batch_b, (size_t)t * H);
+
+        parallel_rmsnorm_batch(ctx->parallel, ctx->batch_x, post_norm_w, ctx->batch_b, t, H, eps);
+        if ((st = hbi_cpu_gemm(ctx->parallel, simd, &lw->gate_proj, ctx->batch_b, ctx->batch_c,
+                               t)) != HBI_OK ||
+            (st = hbi_cpu_gemm(ctx->parallel, simd, &lw->up_proj, ctx->batch_b, ctx->batch_d, t)) !=
+                HBI_OK) {
+            return st;
+        }
+        parallel_swiglu(ctx->parallel, ctx->batch_c, ctx->batch_d, t * IS);
+        st = hbi_cpu_gemm(ctx->parallel, simd, &lw->down_proj, ctx->batch_c, ctx->batch_b, t);
+        if (st != HBI_OK) {
+            return st;
+        }
+        parallel_add_batch(ctx->parallel, ctx->batch_x, ctx->batch_b, (size_t)t * H);
+    }
+
+    if (!compute_logits) {
+        return HBI_OK;
+    }
+
+    const float *final_norm_w = (const float *)hbi_tensor_cdata(&ctx->final_norm);
+    if (!final_norm_w) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama forward_batch: final_norm not bound");
+    }
+    const float *last_hidden = ctx->batch_x + (size_t)(t - 1u) * H;
+    ref_rmsnorm(last_hidden, final_norm_w, ctx->scratch_b, H, eps);
+
+    const hbi_tensor *lm_head_t = &ctx->lm_head;
+    if (!hbi_tensor_cdata(lm_head_t) && (ctx->tied_embeddings || ctx->tie_word_embeddings)) {
+        lm_head_t = &ctx->embed_tokens;
+    }
+    if (!hbi_tensor_cdata(lm_head_t)) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama forward_batch: lm_head not bound");
     }
     return hbi_cpu_matvec(ctx->parallel, simd, lm_head_t, ctx->scratch_b, ctx->logits);
 }
@@ -817,6 +1174,21 @@ static hbi_status llama_create_context(const hbi_model_adapter *self,
     ctx->attn_scores_stride = max_seq;
     ctx->n_threads = 1;
     ALLOC_SCRATCH(logits, V);
+
+    uint32_t batch_cap = (max_seq < LLAMA_PREFILL_BATCH_SIZE) ? max_seq : LLAMA_PREFILL_BATCH_SIZE;
+    if (batch_cap == 0u) {
+        batch_cap = 1u;
+    }
+    ctx->batch_cap = batch_cap;
+    ctx->n_batch = batch_cap;
+    ALLOC_SCRATCH(batch_x, (size_t)batch_cap * H);
+    ALLOC_SCRATCH(batch_b, (size_t)batch_cap * H);
+    ALLOC_SCRATCH(batch_c, (size_t)batch_cap * IS);
+    ALLOC_SCRATCH(batch_d, (size_t)batch_cap * IS);
+    ALLOC_SCRATCH(batch_q, (size_t)batch_cap * QH * HD);
+    ALLOC_SCRATCH(batch_k, (size_t)batch_cap * KH * HD);
+    ALLOC_SCRATCH(batch_v, (size_t)batch_cap * KH * HD);
+    ALLOC_SCRATCH(batch_attn_out, (size_t)batch_cap * QH * HD);
 #undef ALLOC_SCRATCH
 
     ctx->layers = (llama_layer_weights *)hbi_alloc(
@@ -844,6 +1216,8 @@ static hbi_status llama_create_context(const hbi_model_adapter *self,
         sizeof(llama_context) +
         (size_t)(H + H + IS + IS + QH * HD + KH * HD + KH * HD + QH * HD + max_seq + V) *
             sizeof(float) +
+        (size_t)batch_cap * (size_t)(H + H + IS + IS + QH * HD + KH * HD + KH * HD + QH * HD) *
+            sizeof(float) +
         (size_t)desc->num_layers * sizeof(llama_layer_weights);
     ctx->initialized = true;
     fctx->private_data = ctx;
@@ -867,6 +1241,14 @@ cleanup:
     hbi_free(allocator, ctx->attn_out);
     hbi_free(allocator, ctx->attn_scores);
     hbi_free(allocator, ctx->logits);
+    hbi_free(allocator, ctx->batch_x);
+    hbi_free(allocator, ctx->batch_b);
+    hbi_free(allocator, ctx->batch_c);
+    hbi_free(allocator, ctx->batch_d);
+    hbi_free(allocator, ctx->batch_q);
+    hbi_free(allocator, ctx->batch_k);
+    hbi_free(allocator, ctx->batch_v);
+    hbi_free(allocator, ctx->batch_attn_out);
     hbi_free(allocator, ctx->layers);
     if (ctx->kv_handle && ctx->kv_manager) {
         hbi_kv_context_destroy(ctx->kv_manager, ctx->kv_handle);
@@ -934,6 +1316,14 @@ static void llama_destroy_context(const hbi_model_adapter *self, hbi_model_conte
         hbi_free(a, ctx->attn_out);
         hbi_free(a, ctx->attn_scores);
         hbi_free(a, ctx->logits);
+        hbi_free(a, ctx->batch_x);
+        hbi_free(a, ctx->batch_b);
+        hbi_free(a, ctx->batch_c);
+        hbi_free(a, ctx->batch_d);
+        hbi_free(a, ctx->batch_q);
+        hbi_free(a, ctx->batch_k);
+        hbi_free(a, ctx->batch_v);
+        hbi_free(a, ctx->batch_attn_out);
         hbi_free(a, ctx->layers);
         if (ctx->kv_handle && ctx->kv_manager) {
             hbi_kv_context_destroy(ctx->kv_manager, ctx->kv_handle);
@@ -1262,10 +1652,27 @@ static hbi_status llama_forward(hbi_model_context *fctx, const uint32_t *tokens,
                             "llama forward: start_pos=%u + n_tokens=%u exceeds max_seq=%u",
                             start_pos, n_tokens, ctx->max_seq);
     }
-    for (uint32_t i = 0; i < n_tokens; i++) {
-        hbi_status st = forward_one_token(ctx, tokens[i], start_pos + i);
+    if (n_tokens == 1u) {
+        hbi_status st = forward_one_token(ctx, tokens[0], start_pos);
         if (st != HBI_OK) {
             return st;
+        }
+    } else {
+        uint32_t batch = ctx->n_batch > 0u ? ctx->n_batch : 1u;
+        if (batch > ctx->batch_cap) {
+            batch = ctx->batch_cap;
+        }
+        uint32_t done = 0u;
+        while (done < n_tokens) {
+            uint32_t rem = n_tokens - done;
+            uint32_t chunk = (rem < batch) ? rem : batch;
+            bool is_last = (done + chunk == n_tokens);
+            hbi_status st =
+                forward_batch_chunk(ctx, tokens + done, chunk, start_pos + done, is_last);
+            if (st != HBI_OK) {
+                return st;
+            }
+            done += chunk;
         }
     }
     memcpy(logits_out, ctx->logits, (size_t)ctx->vocab_size * sizeof(float));
@@ -1335,6 +1742,23 @@ hbi_status hbi_adapter_llama_set_threads(hbi_model_context *fctx, int n_threads)
     ctx->attn_scores = next_scores;
     ctx->attn_scores_stride = next_stride;
     ctx->n_threads = eff;
+    return HBI_OK;
+}
+
+hbi_status hbi_adapter_llama_set_batch_size(hbi_model_context *fctx, uint32_t n_batch) {
+    if (!fctx || !fctx->private_data) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "llama set_batch_size: NULL context");
+    }
+    llama_context *ctx = (llama_context *)fctx->private_data;
+    if (!ctx->initialized) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama set_batch_size: context not initialized");
+    }
+    if (n_batch == 0u || n_batch > ctx->batch_cap) {
+        return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
+                            "llama set_batch_size: n_batch %u out of range [1, %u]", n_batch,
+                            ctx->batch_cap);
+    }
+    ctx->n_batch = n_batch;
     return HBI_OK;
 }
 

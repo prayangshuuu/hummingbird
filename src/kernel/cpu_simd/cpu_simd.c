@@ -579,3 +579,660 @@ hbi_status hbi_cpu_matvec(hbi_cpu_parallel *par, const hbi_cpu_simd_ops *simd, c
     hbi_cpu_parallel_for(par, M, align, matvec_worker, &args);
     return HBI_OK;
 }
+
+/* ── Cache-blocked GEMM: Y[T, M] = X[T, K] * W[M, K]^T ────────────────────── */
+
+#if HB_HAVE_NEON && (defined(__aarch64__) || defined(_M_ARM64))
+static void gemm_4x4_f32_neon(const float *W, const float *X, float *Y, size_t M, size_t K,
+                              size_t m, size_t t) {
+    const float *w0 = W + m * K;
+    const float *w1 = w0 + K;
+    const float *w2 = w1 + K;
+    const float *w3 = w2 + K;
+    const float *x0 = X + t * K;
+    const float *x1 = x0 + K;
+    const float *x2 = x1 + K;
+    const float *x3 = x2 + K;
+
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f),
+                c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f),
+                c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f),
+                c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f),
+                c33 = vdupq_n_f32(0.0f);
+
+    size_t k = 0u;
+    for (; k + 4u <= K; k += 4u) {
+        float32x4_t vw0 = vld1q_f32(w0 + k);
+        float32x4_t vw1 = vld1q_f32(w1 + k);
+        float32x4_t vw2 = vld1q_f32(w2 + k);
+        float32x4_t vw3 = vld1q_f32(w3 + k);
+
+        float32x4_t vx0 = vld1q_f32(x0 + k);
+        c00 = vfmaq_f32(c00, vw0, vx0);
+        c01 = vfmaq_f32(c01, vw1, vx0);
+        c02 = vfmaq_f32(c02, vw2, vx0);
+        c03 = vfmaq_f32(c03, vw3, vx0);
+
+        float32x4_t vx1 = vld1q_f32(x1 + k);
+        c10 = vfmaq_f32(c10, vw0, vx1);
+        c11 = vfmaq_f32(c11, vw1, vx1);
+        c12 = vfmaq_f32(c12, vw2, vx1);
+        c13 = vfmaq_f32(c13, vw3, vx1);
+
+        float32x4_t vx2 = vld1q_f32(x2 + k);
+        c20 = vfmaq_f32(c20, vw0, vx2);
+        c21 = vfmaq_f32(c21, vw1, vx2);
+        c22 = vfmaq_f32(c22, vw2, vx2);
+        c23 = vfmaq_f32(c23, vw3, vx2);
+
+        float32x4_t vx3 = vld1q_f32(x3 + k);
+        c30 = vfmaq_f32(c30, vw0, vx3);
+        c31 = vfmaq_f32(c31, vw1, vx3);
+        c32 = vfmaq_f32(c32, vw2, vx3);
+        c33 = vfmaq_f32(c33, vw3, vx3);
+    }
+
+    float32x4_t s0 = vpaddq_f32(vpaddq_f32(c00, c01), vpaddq_f32(c02, c03));
+    float32x4_t s1 = vpaddq_f32(vpaddq_f32(c10, c11), vpaddq_f32(c12, c13));
+    float32x4_t s2 = vpaddq_f32(vpaddq_f32(c20, c21), vpaddq_f32(c22, c23));
+    float32x4_t s3 = vpaddq_f32(vpaddq_f32(c30, c31), vpaddq_f32(c32, c33));
+
+    vst1q_f32(Y + t * M + m, s0);
+    vst1q_f32(Y + (t + 1u) * M + m, s1);
+    vst1q_f32(Y + (t + 2u) * M + m, s2);
+    vst1q_f32(Y + (t + 3u) * M + m, s3);
+
+    for (; k < K; k++) {
+        float fw0 = w0[k], fw1 = w1[k], fw2 = w2[k], fw3 = w3[k];
+        for (size_t r = 0u; r < 4u; r++) {
+            float fx = X[(t + r) * K + k];
+            float *yr = Y + (t + r) * M + m;
+            yr[0] += fw0 * fx;
+            yr[1] += fw1 * fx;
+            yr[2] += fw2 * fx;
+            yr[3] += fw3 * fx;
+        }
+    }
+}
+
+static void gemm_4x4_bf16_neon(const uint16_t *W, const float *X, float *Y, size_t M, size_t K,
+                               size_t m, size_t t) {
+    const uint16_t *w0 = W + m * K;
+    const uint16_t *w1 = w0 + K;
+    const uint16_t *w2 = w1 + K;
+    const uint16_t *w3 = w2 + K;
+    const float *x0 = X + t * K;
+    const float *x1 = x0 + K;
+    const float *x2 = x1 + K;
+    const float *x3 = x2 + K;
+
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f),
+                c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f),
+                c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f),
+                c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f),
+                c33 = vdupq_n_f32(0.0f);
+
+    uint16x8_t z16 = vdupq_n_u16(0u);
+    size_t k = 0u;
+    for (; k + 8u <= K; k += 8u) {
+        uint16x8_t bw0 = vld1q_u16(w0 + k);
+        uint16x8_t bw1 = vld1q_u16(w1 + k);
+        uint16x8_t bw2 = vld1q_u16(w2 + k);
+        uint16x8_t bw3 = vld1q_u16(w3 + k);
+
+        float32x4_t w0_lo = vreinterpretq_f32_u16(vzip1q_u16(z16, bw0));
+        float32x4_t w0_hi = vreinterpretq_f32_u16(vzip2q_u16(z16, bw0));
+        float32x4_t w1_lo = vreinterpretq_f32_u16(vzip1q_u16(z16, bw1));
+        float32x4_t w1_hi = vreinterpretq_f32_u16(vzip2q_u16(z16, bw1));
+        float32x4_t w2_lo = vreinterpretq_f32_u16(vzip1q_u16(z16, bw2));
+        float32x4_t w2_hi = vreinterpretq_f32_u16(vzip2q_u16(z16, bw2));
+        float32x4_t w3_lo = vreinterpretq_f32_u16(vzip1q_u16(z16, bw3));
+        float32x4_t w3_hi = vreinterpretq_f32_u16(vzip2q_u16(z16, bw3));
+
+        float32x4_t x0_lo = vld1q_f32(x0 + k);
+        float32x4_t x0_hi = vld1q_f32(x0 + k + 4u);
+        c00 = vfmaq_f32(c00, w0_lo, x0_lo);
+        c01 = vfmaq_f32(c01, w1_lo, x0_lo);
+        c02 = vfmaq_f32(c02, w2_lo, x0_lo);
+        c03 = vfmaq_f32(c03, w3_lo, x0_lo);
+        c00 = vfmaq_f32(c00, w0_hi, x0_hi);
+        c01 = vfmaq_f32(c01, w1_hi, x0_hi);
+        c02 = vfmaq_f32(c02, w2_hi, x0_hi);
+        c03 = vfmaq_f32(c03, w3_hi, x0_hi);
+
+        float32x4_t x1_lo = vld1q_f32(x1 + k);
+        float32x4_t x1_hi = vld1q_f32(x1 + k + 4u);
+        c10 = vfmaq_f32(c10, w0_lo, x1_lo);
+        c11 = vfmaq_f32(c11, w1_lo, x1_lo);
+        c12 = vfmaq_f32(c12, w2_lo, x1_lo);
+        c13 = vfmaq_f32(c13, w3_lo, x1_lo);
+        c10 = vfmaq_f32(c10, w0_hi, x1_hi);
+        c11 = vfmaq_f32(c11, w1_hi, x1_hi);
+        c12 = vfmaq_f32(c12, w2_hi, x1_hi);
+        c13 = vfmaq_f32(c13, w3_hi, x1_hi);
+
+        float32x4_t x2_lo = vld1q_f32(x2 + k);
+        float32x4_t x2_hi = vld1q_f32(x2 + k + 4u);
+        c20 = vfmaq_f32(c20, w0_lo, x2_lo);
+        c21 = vfmaq_f32(c21, w1_lo, x2_lo);
+        c22 = vfmaq_f32(c22, w2_lo, x2_lo);
+        c23 = vfmaq_f32(c23, w3_lo, x2_lo);
+        c20 = vfmaq_f32(c20, w0_hi, x2_hi);
+        c21 = vfmaq_f32(c21, w1_hi, x2_hi);
+        c22 = vfmaq_f32(c22, w2_hi, x2_hi);
+        c23 = vfmaq_f32(c23, w3_hi, x2_hi);
+
+        float32x4_t x3_lo = vld1q_f32(x3 + k);
+        float32x4_t x3_hi = vld1q_f32(x3 + k + 4u);
+        c30 = vfmaq_f32(c30, w0_lo, x3_lo);
+        c31 = vfmaq_f32(c31, w1_lo, x3_lo);
+        c32 = vfmaq_f32(c32, w2_lo, x3_lo);
+        c33 = vfmaq_f32(c33, w3_lo, x3_lo);
+        c30 = vfmaq_f32(c30, w0_hi, x3_hi);
+        c31 = vfmaq_f32(c31, w1_hi, x3_hi);
+        c32 = vfmaq_f32(c32, w2_hi, x3_hi);
+        c33 = vfmaq_f32(c33, w3_hi, x3_hi);
+    }
+
+    float32x4_t s0 = vpaddq_f32(vpaddq_f32(c00, c01), vpaddq_f32(c02, c03));
+    float32x4_t s1 = vpaddq_f32(vpaddq_f32(c10, c11), vpaddq_f32(c12, c13));
+    float32x4_t s2 = vpaddq_f32(vpaddq_f32(c20, c21), vpaddq_f32(c22, c23));
+    float32x4_t s3 = vpaddq_f32(vpaddq_f32(c30, c31), vpaddq_f32(c32, c33));
+
+    vst1q_f32(Y + t * M + m, s0);
+    vst1q_f32(Y + (t + 1u) * M + m, s1);
+    vst1q_f32(Y + (t + 2u) * M + m, s2);
+    vst1q_f32(Y + (t + 3u) * M + m, s3);
+
+    for (; k < K; k++) {
+        float fw0 = bf16_to_f32_scalar(w0[k]), fw1 = bf16_to_f32_scalar(w1[k]),
+              fw2 = bf16_to_f32_scalar(w2[k]), fw3 = bf16_to_f32_scalar(w3[k]);
+        for (size_t r = 0u; r < 4u; r++) {
+            float fx = X[(t + r) * K + k];
+            float *yr = Y + (t + r) * M + m;
+            yr[0] += fw0 * fx;
+            yr[1] += fw1 * fx;
+            yr[2] += fw2 * fx;
+            yr[3] += fw3 * fx;
+        }
+    }
+}
+
+#if defined(__ARM_FP16_FORMAT_IEEE)
+static void gemm_4x4_f16_neon(const uint16_t *W, const float *X, float *Y, size_t M, size_t K,
+                              size_t m, size_t t) {
+    const uint16_t *w0 = W + m * K;
+    const uint16_t *w1 = w0 + K;
+    const uint16_t *w2 = w1 + K;
+    const uint16_t *w3 = w2 + K;
+    const float *x0 = X + t * K;
+    const float *x1 = x0 + K;
+    const float *x2 = x1 + K;
+    const float *x3 = x2 + K;
+
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f),
+                c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f),
+                c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f),
+                c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f),
+                c33 = vdupq_n_f32(0.0f);
+
+    size_t k = 0u;
+    for (; k + 8u <= K; k += 8u) {
+        uint16x8_t hw0 = vld1q_u16(w0 + k);
+        uint16x8_t hw1 = vld1q_u16(w1 + k);
+        uint16x8_t hw2 = vld1q_u16(w2 + k);
+        uint16x8_t hw3 = vld1q_u16(w3 + k);
+
+        float32x4_t w0_lo = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(hw0)));
+        float32x4_t w0_hi = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(hw0)));
+        float32x4_t w1_lo = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(hw1)));
+        float32x4_t w1_hi = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(hw1)));
+        float32x4_t w2_lo = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(hw2)));
+        float32x4_t w2_hi = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(hw2)));
+        float32x4_t w3_lo = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(hw3)));
+        float32x4_t w3_hi = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(hw3)));
+
+        float32x4_t x0_lo = vld1q_f32(x0 + k);
+        float32x4_t x0_hi = vld1q_f32(x0 + k + 4u);
+        c00 = vfmaq_f32(c00, w0_lo, x0_lo);
+        c01 = vfmaq_f32(c01, w1_lo, x0_lo);
+        c02 = vfmaq_f32(c02, w2_lo, x0_lo);
+        c03 = vfmaq_f32(c03, w3_lo, x0_lo);
+        c00 = vfmaq_f32(c00, w0_hi, x0_hi);
+        c01 = vfmaq_f32(c01, w1_hi, x0_hi);
+        c02 = vfmaq_f32(c02, w2_hi, x0_hi);
+        c03 = vfmaq_f32(c03, w3_hi, x0_hi);
+
+        float32x4_t x1_lo = vld1q_f32(x1 + k);
+        float32x4_t x1_hi = vld1q_f32(x1 + k + 4u);
+        c10 = vfmaq_f32(c10, w0_lo, x1_lo);
+        c11 = vfmaq_f32(c11, w1_lo, x1_lo);
+        c12 = vfmaq_f32(c12, w2_lo, x1_lo);
+        c13 = vfmaq_f32(c13, w3_lo, x1_lo);
+        c10 = vfmaq_f32(c10, w0_hi, x1_hi);
+        c11 = vfmaq_f32(c11, w1_hi, x1_hi);
+        c12 = vfmaq_f32(c12, w2_hi, x1_hi);
+        c13 = vfmaq_f32(c13, w3_hi, x1_hi);
+
+        float32x4_t x2_lo = vld1q_f32(x2 + k);
+        float32x4_t x2_hi = vld1q_f32(x2 + k + 4u);
+        c20 = vfmaq_f32(c20, w0_lo, x2_lo);
+        c21 = vfmaq_f32(c21, w1_lo, x2_lo);
+        c22 = vfmaq_f32(c22, w2_lo, x2_lo);
+        c23 = vfmaq_f32(c23, w3_lo, x2_lo);
+        c20 = vfmaq_f32(c20, w0_hi, x2_hi);
+        c21 = vfmaq_f32(c21, w1_hi, x2_hi);
+        c22 = vfmaq_f32(c22, w2_hi, x2_hi);
+        c23 = vfmaq_f32(c23, w3_hi, x2_hi);
+
+        float32x4_t x3_lo = vld1q_f32(x3 + k);
+        float32x4_t x3_hi = vld1q_f32(x3 + k + 4u);
+        c30 = vfmaq_f32(c30, w0_lo, x3_lo);
+        c31 = vfmaq_f32(c31, w1_lo, x3_lo);
+        c32 = vfmaq_f32(c32, w2_lo, x3_lo);
+        c33 = vfmaq_f32(c33, w3_lo, x3_lo);
+        c30 = vfmaq_f32(c30, w0_hi, x3_hi);
+        c31 = vfmaq_f32(c31, w1_hi, x3_hi);
+        c32 = vfmaq_f32(c32, w2_hi, x3_hi);
+        c33 = vfmaq_f32(c33, w3_hi, x3_hi);
+    }
+
+    float32x4_t s0 = vpaddq_f32(vpaddq_f32(c00, c01), vpaddq_f32(c02, c03));
+    float32x4_t s1 = vpaddq_f32(vpaddq_f32(c10, c11), vpaddq_f32(c12, c13));
+    float32x4_t s2 = vpaddq_f32(vpaddq_f32(c20, c21), vpaddq_f32(c22, c23));
+    float32x4_t s3 = vpaddq_f32(vpaddq_f32(c30, c31), vpaddq_f32(c32, c33));
+
+    vst1q_f32(Y + t * M + m, s0);
+    vst1q_f32(Y + (t + 1u) * M + m, s1);
+    vst1q_f32(Y + (t + 2u) * M + m, s2);
+    vst1q_f32(Y + (t + 3u) * M + m, s3);
+
+    for (; k < K; k++) {
+        float fw0 = fp16_to_f32_scalar(w0[k]), fw1 = fp16_to_f32_scalar(w1[k]),
+              fw2 = fp16_to_f32_scalar(w2[k]), fw3 = fp16_to_f32_scalar(w3[k]);
+        for (size_t r = 0u; r < 4u; r++) {
+            float fx = X[(t + r) * K + k];
+            float *yr = Y + (t + r) * M + m;
+            yr[0] += fw0 * fx;
+            yr[1] += fw1 * fx;
+            yr[2] += fw2 * fx;
+            yr[3] += fw3 * fx;
+        }
+    }
+}
+#endif
+#endif /* HB_HAVE_NEON && aarch64 */
+
+#if HB_HAVE_X86_64
+HB_TARGET_AVX2_FMA
+static void gemm_2x4_f32_avx2(const float *W, const float *X, float *Y, size_t M, size_t K,
+                              size_t m, size_t t) {
+    const float *w0 = W + m * K;
+    const float *w1 = w0 + K;
+    const float *x0 = X + t * K;
+    const float *x1 = x0 + K;
+    const float *x2 = x1 + K;
+    const float *x3 = x2 + K;
+
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+
+    size_t k = 0u;
+    for (; k + 8u <= K; k += 8u) {
+        __m256 vw0 = _mm256_loadu_ps(w0 + k);
+        __m256 vw1 = _mm256_loadu_ps(w1 + k);
+        __m256 vx0 = _mm256_loadu_ps(x0 + k);
+        __m256 vx1 = _mm256_loadu_ps(x1 + k);
+        __m256 vx2 = _mm256_loadu_ps(x2 + k);
+        __m256 vx3 = _mm256_loadu_ps(x3 + k);
+        c00 = _mm256_fmadd_ps(vw0, vx0, c00);
+        c01 = _mm256_fmadd_ps(vw1, vx0, c01);
+        c10 = _mm256_fmadd_ps(vw0, vx1, c10);
+        c11 = _mm256_fmadd_ps(vw1, vx1, c11);
+        c20 = _mm256_fmadd_ps(vw0, vx2, c20);
+        c21 = _mm256_fmadd_ps(vw1, vx2, c21);
+        c30 = _mm256_fmadd_ps(vw0, vx3, c30);
+        c31 = _mm256_fmadd_ps(vw1, vx3, c31);
+    }
+
+    float s00 = avx2_hsum_f32(c00), s01 = avx2_hsum_f32(c01);
+    float s10 = avx2_hsum_f32(c10), s11 = avx2_hsum_f32(c11);
+    float s20 = avx2_hsum_f32(c20), s21 = avx2_hsum_f32(c21);
+    float s30 = avx2_hsum_f32(c30), s31 = avx2_hsum_f32(c31);
+    for (; k < K; k++) {
+        float fw0 = w0[k], fw1 = w1[k];
+        float fx0 = x0[k], fx1 = x1[k], fx2 = x2[k], fx3 = x3[k];
+        s00 += fw0 * fx0;
+        s01 += fw1 * fx0;
+        s10 += fw0 * fx1;
+        s11 += fw1 * fx1;
+        s20 += fw0 * fx2;
+        s21 += fw1 * fx2;
+        s30 += fw0 * fx3;
+        s31 += fw1 * fx3;
+    }
+    Y[t * M + m] = s00;
+    Y[t * M + m + 1u] = s01;
+    Y[(t + 1u) * M + m] = s10;
+    Y[(t + 1u) * M + m + 1u] = s11;
+    Y[(t + 2u) * M + m] = s20;
+    Y[(t + 2u) * M + m + 1u] = s21;
+    Y[(t + 3u) * M + m] = s30;
+    Y[(t + 3u) * M + m + 1u] = s31;
+}
+
+HB_TARGET_AVX2_FMA
+static void gemm_2x4_bf16_avx2(const uint16_t *W, const float *X, float *Y, size_t M, size_t K,
+                               size_t m, size_t t) {
+    const uint16_t *w0 = W + m * K;
+    const uint16_t *w1 = w0 + K;
+    const float *x0 = X + t * K;
+    const float *x1 = x0 + K;
+    const float *x2 = x1 + K;
+    const float *x3 = x2 + K;
+
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+
+    size_t k = 0u;
+    for (; k + 8u <= K; k += 8u) {
+        __m256 vw0 = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w0 + k))), 16));
+        __m256 vw1 = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w1 + k))), 16));
+        __m256 vx0 = _mm256_loadu_ps(x0 + k);
+        __m256 vx1 = _mm256_loadu_ps(x1 + k);
+        __m256 vx2 = _mm256_loadu_ps(x2 + k);
+        __m256 vx3 = _mm256_loadu_ps(x3 + k);
+        c00 = _mm256_fmadd_ps(vw0, vx0, c00);
+        c01 = _mm256_fmadd_ps(vw1, vx0, c01);
+        c10 = _mm256_fmadd_ps(vw0, vx1, c10);
+        c11 = _mm256_fmadd_ps(vw1, vx1, c11);
+        c20 = _mm256_fmadd_ps(vw0, vx2, c20);
+        c21 = _mm256_fmadd_ps(vw1, vx2, c21);
+        c30 = _mm256_fmadd_ps(vw0, vx3, c30);
+        c31 = _mm256_fmadd_ps(vw1, vx3, c31);
+    }
+
+    float s00 = avx2_hsum_f32(c00), s01 = avx2_hsum_f32(c01);
+    float s10 = avx2_hsum_f32(c10), s11 = avx2_hsum_f32(c11);
+    float s20 = avx2_hsum_f32(c20), s21 = avx2_hsum_f32(c21);
+    float s30 = avx2_hsum_f32(c30), s31 = avx2_hsum_f32(c31);
+    for (; k < K; k++) {
+        float fw0 = bf16_to_f32_scalar(w0[k]), fw1 = bf16_to_f32_scalar(w1[k]);
+        float fx0 = x0[k], fx1 = x1[k], fx2 = x2[k], fx3 = x3[k];
+        s00 += fw0 * fx0;
+        s01 += fw1 * fx0;
+        s10 += fw0 * fx1;
+        s11 += fw1 * fx1;
+        s20 += fw0 * fx2;
+        s21 += fw1 * fx2;
+        s30 += fw0 * fx3;
+        s31 += fw1 * fx3;
+    }
+    Y[t * M + m] = s00;
+    Y[t * M + m + 1u] = s01;
+    Y[(t + 1u) * M + m] = s10;
+    Y[(t + 1u) * M + m + 1u] = s11;
+    Y[(t + 2u) * M + m] = s20;
+    Y[(t + 2u) * M + m + 1u] = s21;
+    Y[(t + 3u) * M + m] = s30;
+    Y[(t + 3u) * M + m + 1u] = s31;
+}
+
+HB_TARGET_AVX2_FMA_F16C
+static void gemm_2x4_f16_avx2_f16c(const uint16_t *W, const float *X, float *Y, size_t M, size_t K,
+                                   size_t m, size_t t) {
+    const uint16_t *w0 = W + m * K;
+    const uint16_t *w1 = w0 + K;
+    const float *x0 = X + t * K;
+    const float *x1 = x0 + K;
+    const float *x2 = x1 + K;
+    const float *x3 = x2 + K;
+
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+
+    size_t k = 0u;
+    for (; k + 8u <= K; k += 8u) {
+        __m256 vw0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(const void *)(w0 + k)));
+        __m256 vw1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(const void *)(w1 + k)));
+        __m256 vx0 = _mm256_loadu_ps(x0 + k);
+        __m256 vx1 = _mm256_loadu_ps(x1 + k);
+        __m256 vx2 = _mm256_loadu_ps(x2 + k);
+        __m256 vx3 = _mm256_loadu_ps(x3 + k);
+        c00 = _mm256_fmadd_ps(vw0, vx0, c00);
+        c01 = _mm256_fmadd_ps(vw1, vx0, c01);
+        c10 = _mm256_fmadd_ps(vw0, vx1, c10);
+        c11 = _mm256_fmadd_ps(vw1, vx1, c11);
+        c20 = _mm256_fmadd_ps(vw0, vx2, c20);
+        c21 = _mm256_fmadd_ps(vw1, vx2, c21);
+        c30 = _mm256_fmadd_ps(vw0, vx3, c30);
+        c31 = _mm256_fmadd_ps(vw1, vx3, c31);
+    }
+
+    float s00 = avx2_hsum_f32(c00), s01 = avx2_hsum_f32(c01);
+    float s10 = avx2_hsum_f32(c10), s11 = avx2_hsum_f32(c11);
+    float s20 = avx2_hsum_f32(c20), s21 = avx2_hsum_f32(c21);
+    float s30 = avx2_hsum_f32(c30), s31 = avx2_hsum_f32(c31);
+    for (; k < K; k++) {
+        float fw0 = fp16_to_f32_scalar(w0[k]), fw1 = fp16_to_f32_scalar(w1[k]);
+        float fx0 = x0[k], fx1 = x1[k], fx2 = x2[k], fx3 = x3[k];
+        s00 += fw0 * fx0;
+        s01 += fw1 * fx0;
+        s10 += fw0 * fx1;
+        s11 += fw1 * fx1;
+        s20 += fw0 * fx2;
+        s21 += fw1 * fx2;
+        s30 += fw0 * fx3;
+        s31 += fw1 * fx3;
+    }
+    Y[t * M + m] = s00;
+    Y[t * M + m + 1u] = s01;
+    Y[(t + 1u) * M + m] = s10;
+    Y[(t + 1u) * M + m + 1u] = s11;
+    Y[(t + 2u) * M + m] = s20;
+    Y[(t + 2u) * M + m + 1u] = s21;
+    Y[(t + 3u) * M + m] = s30;
+    Y[(t + 3u) * M + m + 1u] = s31;
+}
+#endif
+
+typedef struct gemm_task_ctx {
+    const hbi_cpu_simd_ops *simd;
+    const void *w_data;
+    hbi_dtype dtype;
+    const float *X;
+    float *Y;
+    size_t T;
+    size_t M;
+    size_t K;
+} gemm_task_ctx;
+
+static void gemm_worker(void *user, size_t start, size_t end, int worker_id) {
+    HB_UNUSED(worker_id);
+    const gemm_task_ctx *c = (const gemm_task_ctx *)user;
+    const hbi_cpu_simd_ops *simd = c->simd;
+    const float *X = c->X;
+    float *Y = c->Y;
+    size_t T = c->T;
+    size_t M = c->M;
+    size_t K = c->K;
+    bool use_scalar = (strcmp(simd->backend_name, "scalar") == 0);
+
+    for (size_t t0 = 0u; t0 < T; t0 += 32u) {
+        size_t t1 = t0 + 32u;
+        if (t1 > T) {
+            t1 = T;
+        }
+        size_t m = start;
+
+#if HB_HAVE_NEON && (defined(__aarch64__) || defined(_M_ARM64))
+        if (!use_scalar && strcmp(simd->backend_name, "neon") == 0) {
+            for (; m + 4u <= end; m += 4u) {
+                size_t t = t0;
+                for (; t + 4u <= t1; t += 4u) {
+                    if (c->dtype == HBI_DTYPE_FP32) {
+                        gemm_4x4_f32_neon((const float *)c->w_data, X, Y, M, K, m, t);
+                    } else if (c->dtype == HBI_DTYPE_BF16) {
+                        gemm_4x4_bf16_neon((const uint16_t *)c->w_data, X, Y, M, K, m, t);
+                    } else {
+#if defined(__ARM_FP16_FORMAT_IEEE)
+                        gemm_4x4_f16_neon((const uint16_t *)c->w_data, X, Y, M, K, m, t);
+#else
+                        for (size_t rr = 0u; rr < 4u; rr++) {
+                            for (size_t cc = 0u; cc < 4u; cc++) {
+                                Y[(t + rr) * M + (m + cc)] =
+                                    simd->dot_f16_f32((const uint16_t *)c->w_data + (m + cc) * K,
+                                                      X + (t + rr) * K, K);
+                            }
+                        }
+#endif
+                    }
+                }
+                for (; t < t1; t++) {
+                    const float *xt = X + t * K;
+                    for (size_t cc = 0u; cc < 4u; cc++) {
+                        if (c->dtype == HBI_DTYPE_FP32) {
+                            Y[t * M + (m + cc)] =
+                                simd->dot_f32(xt, (const float *)c->w_data + (m + cc) * K, K);
+                        } else if (c->dtype == HBI_DTYPE_BF16) {
+                            Y[t * M + (m + cc)] = simd->dot_bf16_f32(
+                                (const uint16_t *)c->w_data + (m + cc) * K, xt, K);
+                        } else {
+                            Y[t * M + (m + cc)] = simd->dot_f16_f32(
+                                (const uint16_t *)c->w_data + (m + cc) * K, xt, K);
+                        }
+                    }
+                }
+            }
+        }
+#elif HB_HAVE_X86_64
+        if (!use_scalar && strcmp(simd->backend_name, "avx2") == 0) {
+            for (; m + 2u <= end; m += 2u) {
+                size_t t = t0;
+                for (; t + 4u <= t1; t += 4u) {
+                    if (c->dtype == HBI_DTYPE_FP32) {
+                        gemm_2x4_f32_avx2((const float *)c->w_data, X, Y, M, K, m, t);
+                    } else if (c->dtype == HBI_DTYPE_BF16) {
+                        gemm_2x4_bf16_avx2((const uint16_t *)c->w_data, X, Y, M, K, m, t);
+                    } else if ((simd->active_features & HBI_CPU_FEAT_F16C) != 0u) {
+                        gemm_2x4_f16_avx2_f16c((const uint16_t *)c->w_data, X, Y, M, K, m, t);
+                    } else {
+                        for (size_t rr = 0u; rr < 4u; rr++) {
+                            for (size_t cc = 0u; cc < 2u; cc++) {
+                                Y[(t + rr) * M + (m + cc)] =
+                                    simd->dot_f16_f32((const uint16_t *)c->w_data + (m + cc) * K,
+                                                      X + (t + rr) * K, K);
+                            }
+                        }
+                    }
+                }
+                for (; t < t1; t++) {
+                    const float *xt = X + t * K;
+                    for (size_t cc = 0u; cc < 2u; cc++) {
+                        if (c->dtype == HBI_DTYPE_FP32) {
+                            Y[t * M + (m + cc)] =
+                                simd->dot_f32(xt, (const float *)c->w_data + (m + cc) * K, K);
+                        } else if (c->dtype == HBI_DTYPE_BF16) {
+                            Y[t * M + (m + cc)] = simd->dot_bf16_f32(
+                                (const uint16_t *)c->w_data + (m + cc) * K, xt, K);
+                        } else {
+                            Y[t * M + (m + cc)] = simd->dot_f16_f32(
+                                (const uint16_t *)c->w_data + (m + cc) * K, xt, K);
+                        }
+                    }
+                }
+            }
+        }
+#else
+        (void)use_scalar;
+#endif
+
+        for (; m < end; m++) {
+            if (c->dtype == HBI_DTYPE_FP32) {
+                const float *wm = (const float *)c->w_data + m * K;
+                hbi_dot_f32_fn dot = simd->dot_f32;
+                for (size_t t = t0; t < t1; t++) {
+                    Y[t * M + m] = dot(X + t * K, wm, K);
+                }
+            } else if (c->dtype == HBI_DTYPE_BF16) {
+                const uint16_t *wm = (const uint16_t *)c->w_data + m * K;
+                hbi_dot_u16_f32_fn dot = simd->dot_bf16_f32;
+                for (size_t t = t0; t < t1; t++) {
+                    Y[t * M + m] = dot(wm, X + t * K, K);
+                }
+            } else {
+                const uint16_t *wm = (const uint16_t *)c->w_data + m * K;
+                hbi_dot_u16_f32_fn dot = simd->dot_f16_f32;
+                for (size_t t = t0; t < t1; t++) {
+                    Y[t * M + m] = dot(wm, X + t * K, K);
+                }
+            }
+        }
+    }
+}
+
+hbi_status hbi_cpu_gemm(hbi_cpu_parallel *par, const hbi_cpu_simd_ops *simd, const hbi_tensor *W,
+                        const float *X, float *Y, size_t T) {
+    if (!W || !X || !Y) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "cpu_gemm: NULL arg");
+    }
+    if (T == 0u) {
+        return HBI_OK;
+    }
+    if (T == 1u) {
+        return hbi_cpu_matvec(par, simd, W, X, Y);
+    }
+    const void *w_data = hbi_tensor_cdata(W);
+    if (!w_data) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "cpu_gemm: unbound weight tensor");
+    }
+    if (W->shape.rank != 2u || W->shape.dims[0] <= 0 || W->shape.dims[1] <= 0) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "cpu_gemm: W must be 2D with positive dims");
+    }
+    if (W->dtype != HBI_DTYPE_FP32 && W->dtype != HBI_DTYPE_BF16 && W->dtype != HBI_DTYPE_FP16) {
+        return HBI_ERR_SETF(HBI_ERR_UNSUPPORTED, 0, "cpu_gemm: unsupported weight dtype '%s'",
+                            hbi_dtype_str(W->dtype));
+    }
+    if (!simd) {
+        simd = hbi_cpu_simd_get();
+    }
+
+    size_t M = (size_t)W->shape.dims[0];
+    size_t K = (size_t)W->shape.dims[1];
+    gemm_task_ctx args = {
+        .simd = simd,
+        .w_data = w_data,
+        .dtype = W->dtype,
+        .X = X,
+        .Y = Y,
+        .T = T,
+        .M = M,
+        .K = K,
+    };
+
+    if (!par || hbi_cpu_parallel_threads(par) <= 1) {
+        gemm_worker(&args, 0u, M, 0);
+        return HBI_OK;
+    }
+
+    size_t align = hbi_cpu_parallel_cacheline_bytes(par) / sizeof(float);
+    hbi_cpu_parallel_for(par, M, align, gemm_worker, &args);
+    return HBI_OK;
+}

@@ -15,9 +15,9 @@ static int usage(FILE *out) {
             "commands:\n"
             "  run       one-shot prompt completion\n"
             "  chat      interactive multi-turn session\n"
+            "  bench     prompt-processing and decode benchmark\n"
             "  serve     OpenAI-compatible HTTP server (not yet implemented)\n"
             "  convert   produce a .hbm model container (not yet implemented)\n"
-            "  bench     run benchmarks (not yet implemented)\n"
             "  doctor    inspect environment and model fit (not yet implemented)\n"
             "  plan      show the placement/memory plan (not yet implemented)\n"
             "\n"
@@ -49,8 +49,11 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "chat") == 0) {
         return hb_cmd_chat(argc - 2, argv + 2);
     }
+    if (strcmp(cmd, "bench") == 0) {
+        return hb_cmd_bench(argc - 2, argv + 2);
+    }
 
-    static const char *const stubbed[] = {"serve", "convert", "bench", "doctor", "plan"};
+    static const char *const stubbed[] = {"serve", "convert", "doctor", "plan"};
     for (size_t i = 0; i < sizeof(stubbed) / sizeof(stubbed[0]); ++i) {
         if (strcmp(cmd, stubbed[i]) == 0) {
             fprintf(stderr, "hb: '%s' is not implemented yet.\n", cmd);

@@ -82,6 +82,7 @@ typedef struct hb_model_info {
     uint32_t struct_size;
     char architecture[64];
     char chat_template[32];
+    char dtype[16];
     uint64_t n_params;
     uint32_t ctx_len;
     uint32_t vocab_size;

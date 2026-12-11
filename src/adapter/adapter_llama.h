@@ -47,6 +47,10 @@ hbi_status hbi_adapter_llama_get_flags(const hbi_model_context *fctx, hbi_llama_
  * 1 = exact single-threaded path). */
 hbi_status hbi_adapter_llama_set_threads(hbi_model_context *fctx, int n_threads);
 
+/* Override effective prefill chunk size (1..preallocated cap, default 256).
+ * Primarily for testing chunk boundaries without reallocating scratch. */
+hbi_status hbi_adapter_llama_set_batch_size(hbi_model_context *fctx, uint32_t n_batch);
+
 #ifdef __cplusplus
 }
 #endif
