@@ -271,6 +271,7 @@ typedef struct hbi_model_adapter {
     hbi_status (*forward)(hbi_model_context *ctx, const uint32_t *tokens, uint32_t n_tokens,
                           uint32_t start_pos, float *logits_out);
     hbi_status (*reset)(hbi_model_context *ctx);
+    hbi_status (*set_threads)(hbi_model_context *ctx, int n_threads);
 
     /* Report capabilities as a bitmask of hbi_model_capability flags. */
     uint32_t (*get_capabilities)(const struct hbi_model_adapter *self);

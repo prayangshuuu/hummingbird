@@ -6,13 +6,13 @@
 # Layer 4. Depends on common, platform, tensor, memory. Never on `backend` (a
 # backend depends on kernel, not the reverse — see 03-dependency-graph.md).
 
-add_library(hb_kernel STATIC kernel.c)
+add_library(hb_kernel STATIC kernel.c cpu_parallel.c)
 add_library(hummingbird::kernel ALIAS hb_kernel)
 
 target_include_directories(hb_kernel
     PUBLIC "${HB_SRC_DIR}" "${HB_INCLUDE_DIR}")
 
-target_link_libraries(hb_kernel PUBLIC hb_common hb_platform hb_tensor hb_memory)
+target_link_libraries(hb_kernel PUBLIC hb_common hb_platform hb_threadpool hb_tensor hb_memory)
 
 hb_apply_common(hb_kernel)
 
@@ -22,4 +22,10 @@ if(HB_BUILD_TESTS)
     hb_apply_common(test_kernel)
     add_test(NAME kernel COMMAND test_kernel)
     set_tests_properties(kernel PROPERTIES LABELS unit)
+
+    add_executable(test_cpu_parallel cpu_parallel_test.c)
+    target_link_libraries(test_cpu_parallel PRIVATE hb_kernel hb_test_support)
+    hb_apply_common(test_cpu_parallel)
+    add_test(NAME cpu_parallel COMMAND test_cpu_parallel)
+    set_tests_properties(cpu_parallel PROPERTIES LABELS unit)
 endif()

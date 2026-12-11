@@ -43,6 +43,10 @@ typedef struct hbi_llama_feature_flags {
 
 hbi_status hbi_adapter_llama_get_flags(const hbi_model_context *fctx, hbi_llama_feature_flags *out);
 
+/* Configure worker thread count on a Llama context (<= 0 = auto physical cores,
+ * 1 = exact single-threaded path). */
+hbi_status hbi_adapter_llama_set_threads(hbi_model_context *fctx, int n_threads);
+
 #ifdef __cplusplus
 }
 #endif

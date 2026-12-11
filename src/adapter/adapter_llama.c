@@ -7,6 +7,7 @@
 #include "adapter/adapter_llama.h"
 
 #include "adapter/adapter_internal.h"
+#include "kernel/cpu_parallel.h"
 #include "kv/kv.h"
 #include "logging/logging.h"
 #include "memory/memory.h"
@@ -75,7 +76,11 @@ typedef struct llama_context {
     float *attn_v;
     float *attn_out;
     float *attn_scores;
+    size_t attn_scores_stride;
     float *logits;
+
+    hbi_cpu_parallel *parallel;
+    int n_threads;
 
     hbi_kv_manager *kv_manager;
     hbi_context_handle *kv_handle;
@@ -131,13 +136,48 @@ static void ref_linear(const float *x, const float *W, float *out, uint32_t M, u
     }
 }
 
-static void ref_attention(const float *q, const float *k, const float *v, float *out,
-                          uint32_t num_q, uint32_t num_kv, uint32_t head_dim, uint32_t kv_len,
-                          float *scores_scratch) {
+typedef struct linear_task_ctx {
+    const float *x;
+    const float *W;
+    float *out;
+    uint32_t K;
+} linear_task_ctx;
+
+static void linear_worker(void *user, size_t start, size_t end, int worker_id) {
+    HB_UNUSED(worker_id);
+    const linear_task_ctx *args = (const linear_task_ctx *)user;
+    const float *x = args->x;
+    const float *W = args->W;
+    float *out = args->out;
+    uint32_t K = args->K;
+    for (size_t m = start; m < end; m++) {
+        float acc = 0.0f;
+        const float *row = W + m * K;
+        for (uint32_t k = 0; k < K; k++) {
+            acc += x[k] * row[k];
+        }
+        out[m] = acc;
+    }
+}
+
+static void parallel_linear(hbi_cpu_parallel *par, const float *x, const float *W, float *out,
+                            uint32_t M, uint32_t K) {
+    if (!par || hbi_cpu_parallel_threads(par) <= 1) {
+        ref_linear(x, W, out, M, K);
+        return;
+    }
+    size_t align = hbi_cpu_parallel_cacheline_bytes(par) / sizeof(float);
+    linear_task_ctx args = {.x = x, .W = W, .out = out, .K = K};
+    hbi_cpu_parallel_for(par, M, align, linear_worker, &args);
+}
+
+static void ref_attention_range(const float *q, const float *k, const float *v, float *out,
+                                uint32_t num_q, uint32_t num_kv, uint32_t head_dim, uint32_t kv_len,
+                                float *scores_scratch, uint32_t qh_start, uint32_t qh_end) {
     uint32_t q_per_kv = num_q / num_kv;
     float scale = 1.0f / sqrtf((float)head_dim);
 
-    for (uint32_t qh = 0; qh < num_q; qh++) {
+    for (uint32_t qh = qh_start; qh < qh_end; qh++) {
         uint32_t kvh = qh / q_per_kv;
         const float *qi = q + (size_t)qh * head_dim;
         float *oi = out + (size_t)qh * head_dim;
@@ -175,6 +215,77 @@ static void ref_attention(const float *q, const float *k, const float *v, float 
             }
         }
     }
+}
+
+typedef struct attn_task_ctx {
+    const float *q;
+    const float *k;
+    const float *v;
+    float *out;
+    uint32_t num_q;
+    uint32_t num_kv;
+    uint32_t head_dim;
+    uint32_t kv_len;
+    float *scores_buf;
+    size_t scores_stride;
+} attn_task_ctx;
+
+static void attn_worker(void *user, size_t start, size_t end, int worker_id) {
+    const attn_task_ctx *args = (const attn_task_ctx *)user;
+    float *scores = args->scores_buf + (size_t)worker_id * args->scores_stride;
+    ref_attention_range(args->q, args->k, args->v, args->out, args->num_q, args->num_kv,
+                        args->head_dim, args->kv_len, scores, (uint32_t)start, (uint32_t)end);
+}
+
+static void parallel_attention(llama_context *ctx, const float *q, const float *k, const float *v,
+                               float *out, uint32_t num_q, uint32_t num_kv, uint32_t head_dim,
+                               uint32_t kv_len) {
+    if (!ctx->parallel || hbi_cpu_parallel_threads(ctx->parallel) <= 1 || num_q <= 1u) {
+        ref_attention_range(q, k, v, out, num_q, num_kv, head_dim, kv_len, ctx->attn_scores, 0u,
+                            num_q);
+        return;
+    }
+    size_t cache_floats = hbi_cpu_parallel_cacheline_bytes(ctx->parallel) / sizeof(float);
+    size_t align_heads =
+        (head_dim > 0u && head_dim < cache_floats) ? (cache_floats + head_dim - 1u) / head_dim : 1u;
+    attn_task_ctx args = {
+        .q = q,
+        .k = k,
+        .v = v,
+        .out = out,
+        .num_q = num_q,
+        .num_kv = num_kv,
+        .head_dim = head_dim,
+        .kv_len = kv_len,
+        .scores_buf = ctx->attn_scores,
+        .scores_stride = ctx->attn_scores_stride,
+    };
+    hbi_cpu_parallel_for(ctx->parallel, num_q, align_heads, attn_worker, &args);
+}
+
+typedef struct swiglu_task_ctx {
+    float *c;
+    const float *d;
+} swiglu_task_ctx;
+
+static void swiglu_worker(void *user, size_t start, size_t end, int worker_id) {
+    HB_UNUSED(worker_id);
+    const swiglu_task_ctx *args = (const swiglu_task_ctx *)user;
+    for (size_t i = start; i < end; i++) {
+        args->c[i] = ref_silu(args->c[i]) * args->d[i];
+    }
+}
+
+static void parallel_swiglu(hbi_cpu_parallel *par, float *c, const float *d, uint32_t n) {
+    if (!par || hbi_cpu_parallel_threads(par) <= 1 || n < 1024u) {
+        for (uint32_t i = 0; i < n; i++) {
+            c[i] = ref_silu(c[i]) * d[i];
+        }
+        return;
+    }
+    size_t align = hbi_cpu_parallel_cacheline_bytes(par) / sizeof(float);
+    swiglu_task_ctx args = {.c = c, .d = d};
+    hbi_cpu_parallel_for(par, n, align, swiglu_worker, &args);
 }
 
 /* ── Forward helper (single token) ───────────────────────────────────────── */
@@ -240,9 +351,9 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
         }
 
         ref_rmsnorm(ctx->scratch_a, in_norm_w, ctx->scratch_b, H, eps);
-        ref_linear(ctx->scratch_b, q_w, ctx->attn_q, QH * HD, H);
-        ref_linear(ctx->scratch_b, k_w, ctx->attn_k, KH * HD, H);
-        ref_linear(ctx->scratch_b, v_w, ctx->attn_v, KH * HD, H);
+        parallel_linear(ctx->parallel, ctx->scratch_b, q_w, ctx->attn_q, QH * HD, H);
+        parallel_linear(ctx->parallel, ctx->scratch_b, k_w, ctx->attn_k, KH * HD, H);
+        parallel_linear(ctx->parallel, ctx->scratch_b, v_w, ctx->attn_v, KH * HD, H);
 
         if (ctx->has_qkv_bias) {
             const float *qb = (const float *)hbi_tensor_cdata(&lw->q_bias);
@@ -291,21 +402,18 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
         memcpy(k_cache + kv_pos_offset, ctx->attn_k, (size_t)KH * HD * sizeof(float));
         memcpy(v_cache + kv_pos_offset, ctx->attn_v, (size_t)KH * HD * sizeof(float));
 
-        ref_attention(ctx->attn_q, k_cache, v_cache, ctx->attn_out, QH, KH, HD, kv_len,
-                      ctx->attn_scores);
-        ref_linear(ctx->attn_out, o_w, ctx->scratch_b, H, QH * HD);
+        parallel_attention(ctx, ctx->attn_q, k_cache, v_cache, ctx->attn_out, QH, KH, HD, kv_len);
+        parallel_linear(ctx->parallel, ctx->attn_out, o_w, ctx->scratch_b, H, QH * HD);
 
         for (uint32_t i = 0; i < H; i++) {
             ctx->scratch_a[i] += ctx->scratch_b[i];
         }
 
         ref_rmsnorm(ctx->scratch_a, post_norm_w, ctx->scratch_b, H, eps);
-        ref_linear(ctx->scratch_b, gate_w, ctx->scratch_c, IS, H);
-        ref_linear(ctx->scratch_b, up_w, ctx->scratch_d, IS, H);
-        for (uint32_t i = 0; i < IS; i++) {
-            ctx->scratch_c[i] = ref_silu(ctx->scratch_c[i]) * ctx->scratch_d[i];
-        }
-        ref_linear(ctx->scratch_c, down_w, ctx->scratch_b, H, IS);
+        parallel_linear(ctx->parallel, ctx->scratch_b, gate_w, ctx->scratch_c, IS, H);
+        parallel_linear(ctx->parallel, ctx->scratch_b, up_w, ctx->scratch_d, IS, H);
+        parallel_swiglu(ctx->parallel, ctx->scratch_c, ctx->scratch_d, IS);
+        parallel_linear(ctx->parallel, ctx->scratch_c, down_w, ctx->scratch_b, H, IS);
 
         for (uint32_t i = 0; i < H; i++) {
             ctx->scratch_a[i] += ctx->scratch_b[i];
@@ -325,7 +433,7 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
     if (!lm_head_w) {
         return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama forward: lm_head not bound");
     }
-    ref_linear(ctx->scratch_b, lm_head_w, ctx->logits, ctx->vocab_size, H);
+    parallel_linear(ctx->parallel, ctx->scratch_b, lm_head_w, ctx->logits, ctx->vocab_size, H);
     return HBI_OK;
 }
 
@@ -732,6 +840,8 @@ static hbi_status llama_create_context(const hbi_model_adapter *self,
     ALLOC_SCRATCH(attn_v, KH * HD);
     ALLOC_SCRATCH(attn_out, QH * HD);
     ALLOC_SCRATCH(attn_scores, max_seq);
+    ctx->attn_scores_stride = max_seq;
+    ctx->n_threads = 1;
     ALLOC_SCRATCH(logits, V);
 #undef ALLOC_SCRATCH
 
@@ -837,6 +947,8 @@ static void llama_destroy_context(const hbi_model_adapter *self, hbi_model_conte
     llama_context *ctx = (llama_context *)fctx->private_data;
     if (ctx) {
         hbi_allocator *a = ctx->allocator;
+        hbi_cpu_parallel_destroy(ctx->parallel);
+        ctx->parallel = NULL;
         free_bound_weights(ctx);
         hbi_free(a, ctx->scratch_a);
         hbi_free(a, ctx->scratch_b);
@@ -1201,6 +1313,53 @@ static hbi_status llama_reset(hbi_model_context *fctx) {
     return hbi_kv_context_reset(ctx->kv_manager, ctx->kv_handle);
 }
 
+hbi_status hbi_adapter_llama_set_threads(hbi_model_context *fctx, int n_threads) {
+    if (!fctx || !fctx->private_data) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "llama set_threads: NULL context");
+    }
+    llama_context *ctx = (llama_context *)fctx->private_data;
+    if (!ctx->initialized) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama set_threads: context not initialized");
+    }
+    int eff = (n_threads <= 0) ? hbi_cpu_parallel_default_threads() : n_threads;
+    if (eff == ctx->n_threads && (eff == 1 || ctx->parallel != NULL)) {
+        return HBI_OK;
+    }
+
+    hbi_cpu_parallel *next_par = NULL;
+    if (eff > 1) {
+        hbi_status st = hbi_cpu_parallel_create(&next_par, eff);
+        if (st != HBI_OK) {
+            return st;
+        }
+        eff = hbi_cpu_parallel_threads(next_par);
+    }
+
+    size_t align_floats =
+        next_par ? (hbi_cpu_parallel_cacheline_bytes(next_par) / sizeof(float)) : 16u;
+    if (align_floats == 0u) {
+        align_floats = 16u;
+    }
+    size_t next_stride = ((size_t)ctx->max_seq + align_floats - 1u) / align_floats * align_floats;
+    if (next_stride == 0u) {
+        next_stride = align_floats;
+    }
+    float *next_scores = (float *)hbi_alloc(
+        ctx->allocator, (size_t)eff * next_stride * sizeof(float), 64, HBI_MEM_SCRATCH);
+    if (!next_scores) {
+        hbi_cpu_parallel_destroy(next_par);
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "llama set_threads: attn_scores alloc failed");
+    }
+
+    hbi_cpu_parallel_destroy(ctx->parallel);
+    hbi_free(ctx->allocator, ctx->attn_scores);
+    ctx->parallel = next_par;
+    ctx->attn_scores = next_scores;
+    ctx->attn_scores_stride = next_stride;
+    ctx->n_threads = eff;
+    return HBI_OK;
+}
+
 static uint32_t llama_get_capabilities(const hbi_model_adapter *self) {
     HB_UNUSED(self);
     return HBI_CAP_SUPPORTS_BATCHED_INFERENCE | HBI_CAP_SUPPORTS_QUANTIZED_WEIGHTS |
@@ -1234,6 +1393,7 @@ static void llama_shutdown(const hbi_model_adapter *self) {
         .bind_weights = llama_bind_weights,                                                        \
         .forward = llama_forward,                                                                  \
         .reset = llama_reset,                                                                      \
+        .set_threads = hbi_adapter_llama_set_threads,                                              \
         .get_capabilities = llama_get_capabilities,                                                \
         .get_statistics = llama_get_statistics,                                                    \
         .shutdown = llama_shutdown,                                                                \

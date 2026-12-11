@@ -17,6 +17,11 @@ add_executable(bench_noop bench_noop.c)
 target_link_libraries(bench_noop PRIVATE hummingbird::hummingbird)
 hb_apply_common(bench_noop)
 
+# Multi-threaded CPU forward benchmark (PROMT 25)
+add_executable(bench_forward bench_forward.c)
+target_link_libraries(bench_forward PRIVATE hummingbird::hummingbird)
+hb_apply_common(bench_forward)
+
 # Memory Planner baselines (RFC-005)
 add_executable(bench_planner bench_planner.c)
 target_link_libraries(bench_planner PRIVATE hummingbird::hummingbird)

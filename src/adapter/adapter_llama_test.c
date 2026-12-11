@@ -586,6 +586,52 @@ static void test_per_layer_kv_isolation_and_bounds(void) {
     hbi_format_handler_registry_clear();
 }
 
+static void check_fixture_thread_determinism(const char *fixture_dir) {
+    hbi_load_session *session = NULL;
+    const hbi_model_adapter *adapter = NULL;
+    hbi_model_context *ctx = NULL;
+    init_and_bind_dir(fixture_dir, &session, &adapter, &ctx);
+
+    uint32_t V = ctx->descriptor.vocab_size;
+    const uint32_t prompt_toks[] = {1, 2, 3, 4};
+    const uint32_t decode_tok = 5;
+
+    float *ref_prefill = (float *)calloc(V, sizeof(float));
+    float *ref_decode = (float *)calloc(V, sizeof(float));
+    float *cur_prefill = (float *)calloc(V, sizeof(float));
+    float *cur_decode = (float *)calloc(V, sizeof(float));
+    HBI_CHECK(ref_prefill && ref_decode && cur_prefill && cur_decode);
+
+    HBI_CHECK_EQ_INT(adapter->set_threads(ctx, 1), HBI_OK);
+    HBI_CHECK_EQ_INT(adapter->forward(ctx, prompt_toks, 4u, 0u, ref_prefill), HBI_OK);
+    HBI_CHECK_EQ_INT(adapter->forward(ctx, &decode_tok, 1u, 4u, ref_decode), HBI_OK);
+
+    const int thread_counts[] = {2, 4, 8};
+    for (size_t i = 0; i < HB_ARRAY_LEN(thread_counts); i++) {
+        HBI_CHECK_EQ_INT(adapter->reset(ctx), HBI_OK);
+        HBI_CHECK_EQ_INT(adapter->set_threads(ctx, thread_counts[i]), HBI_OK);
+        HBI_CHECK_EQ_INT(adapter->forward(ctx, prompt_toks, 4u, 0u, cur_prefill), HBI_OK);
+        HBI_CHECK_EQ_INT(adapter->forward(ctx, &decode_tok, 1u, 4u, cur_decode), HBI_OK);
+        HBI_CHECK(memcmp(ref_prefill, cur_prefill, (size_t)V * sizeof(float)) == 0);
+        HBI_CHECK(memcmp(ref_decode, cur_decode, (size_t)V * sizeof(float)) == 0);
+    }
+
+    free(ref_prefill);
+    free(ref_decode);
+    free(cur_prefill);
+    free(cur_decode);
+    adapter->destroy_context(adapter, ctx);
+    hbi_model_load_session_destroy(session);
+    hbi_adapter_registry_clear();
+    hbi_format_handler_registry_clear();
+}
+
+static void test_thread_determinism_tiny_fixtures(void) {
+    check_fixture_thread_determinism("tests/fixtures/tiny_llama");
+    check_fixture_thread_determinism("tests/fixtures/tiny_qwen2");
+    check_fixture_thread_determinism("tests/fixtures/tiny_qwen3");
+}
+
 int main(void) {
     HBI_TEST_BEGIN("adapter_llama");
     HBI_CHECK_EQ_INT(hb_backend_cpu_register(), HBI_OK);
@@ -596,5 +642,6 @@ int main(void) {
     HBI_RUN(test_bind_weights_errors_and_tied_embeddings);
     HBI_RUN(test_per_layer_kv_isolation_and_bounds);
     HBI_RUN(test_qwen_flags_and_geometry);
+    HBI_RUN(test_thread_determinism_tiny_fixtures);
     return HBI_TEST_END();
 }

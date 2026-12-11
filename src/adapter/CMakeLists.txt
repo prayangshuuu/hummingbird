@@ -11,7 +11,7 @@ add_library(hummingbird::adapter ALIAS hb_adapter)
 target_include_directories(hb_adapter
     PUBLIC "${HB_SRC_DIR}" "${HB_INCLUDE_DIR}")
 
-target_link_libraries(hb_adapter PUBLIC hb_common hb_logging hb_memory hb_tensor hb_platform hb_quant hb_kv hb_graph hb_model)
+target_link_libraries(hb_adapter PUBLIC hb_common hb_logging hb_memory hb_tensor hb_platform hb_quant hb_kv hb_graph hb_model hb_kernel)
 if(UNIX)
     target_link_libraries(hb_adapter PUBLIC m)
 endif()

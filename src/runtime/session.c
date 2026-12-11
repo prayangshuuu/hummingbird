@@ -263,6 +263,13 @@ hbi_status hbi_runtime_session_create(const hbi_load_session *model,
             hbi_free(allocator, s);
             return st;
         }
+        if (adapter->set_threads) {
+            st = adapter->set_threads(s->model_ctx, s->config.n_threads);
+            if (st != HBI_OK) {
+                hbi_runtime_session_destroy(s);
+                return st;
+            }
+        }
 
         if (adapter->bind_weights) {
             st = adapter->bind_weights(s->model_ctx, model);

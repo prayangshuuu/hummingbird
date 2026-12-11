@@ -442,6 +442,7 @@ hb_status hb_session_create(hb_model *m, uint32_t ctx_len, hb_session **out) {
     cfg.max_new_tokens = 128u;
     cfg.greedy = true;
     cfg.chat_template = m->chat_template;
+    cfg.n_threads = m->n_threads;
     if (ctx_len > 0u) {
         if (m->info.ctx_len > 0u && ctx_len > m->info.ctx_len) {
             HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
