@@ -1111,6 +1111,537 @@ static int test_hf_config_variants(void) {
     return 0;
 }
 
+/* ── GGUF synthetic writer & tests (PROMT 29) ────────────────────────────── */
+
+typedef struct test_gguf_buf {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} test_gguf_buf;
+
+static int tgb_append(test_gguf_buf *b, const void *src, size_t n) {
+    if (b->len + n > b->cap) {
+        size_t new_cap = b->cap ? b->cap * 2u : 1024u;
+        while (new_cap < b->len + n) {
+            new_cap *= 2u;
+        }
+        uint8_t *p = (uint8_t *)realloc(b->data, new_cap);
+        if (!p) {
+            return -1;
+        }
+        b->data = p;
+        b->cap = new_cap;
+    }
+    if (n > 0) {
+        memcpy(b->data + b->len, src, n);
+        b->len += n;
+    }
+    return 0;
+}
+
+static void tgb_u8(test_gguf_buf *b, uint8_t v) {
+    tgb_append(b, &v, 1);
+}
+
+static void tgb_u16(test_gguf_buf *b, uint16_t v) {
+    uint8_t p[2] = {(uint8_t)(v & 0xffu), (uint8_t)((v >> 8) & 0xffu)};
+    tgb_append(b, p, 2);
+}
+
+static void tgb_u32(test_gguf_buf *b, uint32_t v) {
+    uint8_t p[4] = {(uint8_t)(v & 0xffu), (uint8_t)((v >> 8) & 0xffu), (uint8_t)((v >> 16) & 0xffu),
+                    (uint8_t)((v >> 24) & 0xffu)};
+    tgb_append(b, p, 4);
+}
+
+static void tgb_u64(test_gguf_buf *b, uint64_t v) {
+    uint8_t p[8];
+    for (int i = 0; i < 8; ++i) {
+        p[i] = (uint8_t)((v >> (8 * i)) & 0xffu);
+    }
+    tgb_append(b, p, 8);
+}
+
+static void tgb_f32(test_gguf_buf *b, float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4);
+    tgb_u32(b, u);
+}
+
+static void tgb_f64(test_gguf_buf *b, double d) {
+    uint64_t u = 0;
+    memcpy(&u, &d, 8);
+    tgb_u64(b, u);
+}
+
+static void tgb_str(test_gguf_buf *b, const char *s, size_t n) {
+    tgb_u64(b, (uint64_t)n);
+    tgb_append(b, s, n);
+}
+
+static void tgb_cstr(test_gguf_buf *b, const char *s) {
+    tgb_str(b, s, strlen(s));
+}
+
+static void tgb_kv_header(test_gguf_buf *b, const char *key, hbi_gguf_type t) {
+    tgb_cstr(b, key);
+    tgb_u32(b, (uint32_t)t);
+}
+
+static void tgb_pad_align(test_gguf_buf *b, uint32_t align) {
+    uint32_t rem = (uint32_t)(b->len % align);
+    if (rem != 0u) {
+        uint32_t pad = align - rem;
+        for (uint32_t i = 0; i < pad; ++i) {
+            tgb_u8(b, 0u);
+        }
+    }
+}
+
+static int write_bytes_file(const char *path, const uint8_t *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        return -1;
+    }
+    if (len > 0 && fwrite(data, 1, len, f) != len) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    return 0;
+}
+
+static int test_gguf_roundtrip(void) {
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_gguf_register() == HBI_OK, "register gguf");
+
+    const char *path = "test_tmp_synth_v3.gguf";
+    hbi_path_remove(path);
+
+    /* Construct a synthetic GGUF v3 with:
+     *   - All scalar metadata types (u8, i8, u16, i16, u32, i32, f32, bool,
+     *     string, oversized string >4096, u64, i64, f64)
+     *   - Arrays: STRING ("tokenizer.ggml.tokens"), FLOAT32, INT32, BOOL
+     *   - 3 tensors: two F32 (1D & 2D) and one Q8_0 (2D: ne=[64, 2] -> HF [2, 64])
+     */
+    char long_template[5000];
+    memset(long_template, 'x', sizeof(long_template));
+    memcpy(long_template, "TEMPLATE_HEAD_", 14);
+    memcpy(long_template + 4985, "_TEMPLATE_TAIL!", 15);
+
+    test_gguf_buf b = {0};
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 3u);  /* version 3 */
+    tgb_u64(&b, 3u);  /* n_tensors */
+    tgb_u64(&b, 19u); /* n_kv */
+
+    /* 1..13: all scalar types + oversized chat_template + alignment */
+    tgb_kv_header(&b, "general.architecture", HBI_GGUF_TYPE_STRING);
+    tgb_cstr(&b, "llama");
+
+    tgb_kv_header(&b, "general.alignment", HBI_GGUF_TYPE_UINT32);
+    tgb_u32(&b, 64u);
+
+    tgb_kv_header(&b, "test.u8", HBI_GGUF_TYPE_UINT8);
+    tgb_u8(&b, 200u);
+
+    tgb_kv_header(&b, "test.i8", HBI_GGUF_TYPE_INT8);
+    tgb_u8(&b, (uint8_t)(int8_t)-42);
+
+    tgb_kv_header(&b, "test.u16", HBI_GGUF_TYPE_UINT16);
+    tgb_u16(&b, 50000u);
+
+    tgb_kv_header(&b, "test.i16", HBI_GGUF_TYPE_INT16);
+    tgb_u16(&b, (uint16_t)(int16_t)-12345);
+
+    tgb_kv_header(&b, "llama.embedding_length", HBI_GGUF_TYPE_UINT32);
+    tgb_u32(&b, 16u);
+
+    tgb_kv_header(&b, "test.i32", HBI_GGUF_TYPE_INT32);
+    tgb_u32(&b, (uint32_t)(int32_t)-987654);
+
+    tgb_kv_header(&b, "llama.attention.layer_norm_rms_epsilon", HBI_GGUF_TYPE_FLOAT32);
+    tgb_f32(&b, 1e-5f);
+
+    tgb_kv_header(&b, "test.bool_true", HBI_GGUF_TYPE_BOOL);
+    tgb_u8(&b, 1u);
+
+    tgb_kv_header(&b, "test.bool_false", HBI_GGUF_TYPE_BOOL);
+    tgb_u8(&b, 0u);
+
+    tgb_kv_header(&b, "test.u64", HBI_GGUF_TYPE_UINT64);
+    tgb_u64(&b, UINT64_C(9000000000001));
+
+    tgb_kv_header(&b, "test.i64", HBI_GGUF_TYPE_INT64);
+    tgb_u64(&b, (uint64_t)INT64_C(-9000000000001));
+
+    tgb_kv_header(&b, "test.f64", HBI_GGUF_TYPE_FLOAT64);
+    tgb_f64(&b, 3.141592653589793);
+
+    tgb_kv_header(&b, "tokenizer.chat_template", HBI_GGUF_TYPE_STRING);
+    tgb_str(&b, long_template, sizeof(long_template));
+
+    /* 16..19: arrays */
+    tgb_kv_header(&b, "tokenizer.ggml.tokens", HBI_GGUF_TYPE_ARRAY);
+    tgb_u32(&b, (uint32_t)HBI_GGUF_TYPE_STRING);
+    tgb_u64(&b, 4u);
+    tgb_cstr(&b, "<unk>");
+    tgb_cstr(&b, "");
+    tgb_cstr(&b, "hello");
+    tgb_cstr(&b, "world!");
+
+    tgb_kv_header(&b, "tokenizer.ggml.scores", HBI_GGUF_TYPE_ARRAY);
+    tgb_u32(&b, (uint32_t)HBI_GGUF_TYPE_FLOAT32);
+    tgb_u64(&b, 4u);
+    tgb_f32(&b, -1.0f);
+    tgb_f32(&b, 0.25f);
+    tgb_f32(&b, 1.5f);
+    tgb_f32(&b, 2.75f);
+
+    tgb_kv_header(&b, "tokenizer.ggml.token_type", HBI_GGUF_TYPE_ARRAY);
+    tgb_u32(&b, (uint32_t)HBI_GGUF_TYPE_INT32);
+    tgb_u64(&b, 4u);
+    tgb_u32(&b, 3u);
+    tgb_u32(&b, 1u);
+    tgb_u32(&b, 1u);
+    tgb_u32(&b, 4u);
+
+    tgb_kv_header(&b, "test.bool_arr", HBI_GGUF_TYPE_ARRAY);
+    tgb_u32(&b, (uint32_t)HBI_GGUF_TYPE_BOOL);
+    tgb_u64(&b, 3u);
+    tgb_u8(&b, 1u);
+    tgb_u8(&b, 0u);
+    tgb_u8(&b, 2u);
+
+    /* Compute tensor relative offsets aligned to 64 bytes:
+     *   t0: F32 [8] -> 32 bytes (rel_off = 0)
+     *   t1: F32 ne=[8, 4] -> 128 bytes (rel_off = 64)
+     *   t2: Q8_0 ne=[64, 2] -> 4 blocks * 34 = 136 bytes (rel_off = 192)
+     */
+    tgb_cstr(&b, "blk.0.attn_norm.weight");
+    tgb_u32(&b, 1u);
+    tgb_u64(&b, 8u);
+    tgb_u32(&b, 0u); /* F32 */
+    tgb_u64(&b, 0u);
+
+    tgb_cstr(&b, "blk.0.attn_q.weight");
+    tgb_u32(&b, 2u);
+    tgb_u64(&b, 8u); /* ne[0] = in */
+    tgb_u64(&b, 4u); /* ne[1] = out */
+    tgb_u32(&b, 0u); /* F32 */
+    tgb_u64(&b, 64u);
+
+    tgb_cstr(&b, "blk.0.ffn_down.weight");
+    tgb_u32(&b, 2u);
+    tgb_u64(&b, 64u); /* ne[0] = in */
+    tgb_u64(&b, 2u);  /* ne[1] = out */
+    tgb_u32(&b, 8u);  /* Q8_0 */
+    tgb_u64(&b, 192u);
+
+    tgb_pad_align(&b, 64u);
+    size_t data_base = b.len;
+    float t0_vals[8];
+    for (int i = 0; i < 8; ++i) {
+        t0_vals[i] = (float)(i + 1) * 0.5f;
+        tgb_f32(&b, t0_vals[i]);
+    }
+    tgb_pad_align(&b, 64u);
+    ASSERT(b.len - data_base == 64u, "t1 offset 64");
+    float t1_vals[32];
+    for (int i = 0; i < 32; ++i) {
+        t1_vals[i] = (float)(i - 16) * 0.25f;
+        tgb_f32(&b, t1_vals[i]);
+    }
+    ASSERT(b.len - data_base == 192u, "t2 offset 192");
+    uint8_t t2_vals[136]; /* 4 blocks * 34 bytes */
+    for (size_t i = 0; i < sizeof(t2_vals); ++i) {
+        t2_vals[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+        tgb_u8(&b, t2_vals[i]);
+    }
+
+    ASSERT(write_bytes_file(path, b.data, b.len) == 0, "write synth v3 gguf");
+
+    hbi_load_options opts = {
+        .model_path = path, .format_hint = HBI_MODEL_FORMAT_UNKNOWN, .flags = HBI_LOAD_STRICT};
+    hbi_load_session *session = NULL;
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_OK, "load synth v3 gguf");
+    ASSERT(hbi_load_session_format(session) == HBI_MODEL_FORMAT_GGUF, "format gguf");
+
+    /* Verify scalar metadata. */
+    const hbi_model_metadata *md = hbi_load_session_metadata(session);
+    ASSERT(md != NULL, "metadata non-NULL");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "general.architecture"), "llama") == 0, "arch=llama");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "test.u8"), "200") == 0, "u8");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "test.i8"), "-42") == 0, "i8");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "test.u16"), "50000") == 0, "u16");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "test.i16"), "-12345") == 0, "i16");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "test.i32"), "-987654") == 0, "i32");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "test.u64"), "9000000000001") == 0, "u64");
+    ASSERT(strcmp(hbi_model_metadata_get(md, "test.i64"), "-9000000000001") == 0, "i64");
+    uint32_t emb = 0;
+    float eps = 0.0f;
+    bool bt = false, bf = true;
+    ASSERT(hbi_model_metadata_get_u32(md, "llama.embedding_length", &emb) == HBI_OK && emb == 16u,
+           "embedding_length=16");
+    ASSERT(hbi_model_metadata_get_f32(md, "llama.attention.layer_norm_rms_epsilon", &eps) ==
+                   HBI_OK &&
+               eps > 0.99e-5f && eps < 1.01e-5f,
+           "rms_epsilon");
+    ASSERT(hbi_model_metadata_get_bool(md, "test.bool_true", &bt) == HBI_OK && bt, "bool_true");
+    ASSERT(hbi_model_metadata_get_bool(md, "test.bool_false", &bf) == HBI_OK && !bf, "bool_false");
+    const char *ct = hbi_model_metadata_get(md, "tokenizer.chat_template");
+    ASSERT(ct != NULL && strlen(ct) == sizeof(long_template) &&
+               memcmp(ct, long_template, sizeof(long_template)) == 0,
+           "oversized chat_template preserved");
+
+    /* Verify array views (zero-copy into mmap). */
+    hbi_gguf_array_view tok_view;
+    ASSERT(hbi_load_session_gguf_array(session, "tokenizer.ggml.tokens", &tok_view) == HBI_OK,
+           "tokens array view");
+    ASSERT(tok_view.elem_type == HBI_GGUF_TYPE_STRING && tok_view.count == 4u, "4 string tokens");
+    const char *sp = NULL;
+    size_t slen = 0;
+    ASSERT(hbi_gguf_array_get_string(&tok_view, 0, &sp, &slen) == HBI_OK && slen == 5u &&
+               memcmp(sp, "<unk>", 5u) == 0,
+           "token[0]=<unk>");
+    ASSERT(sp >= (const char *)tok_view.mmap_base &&
+               sp < (const char *)(tok_view.mmap_base + tok_view.mmap_size),
+           "token pointer inside mmap");
+    ASSERT(hbi_gguf_array_get_string(&tok_view, 1, &sp, &slen) == HBI_OK && slen == 0u,
+           "token[1]=empty");
+    ASSERT(hbi_gguf_array_get_string(&tok_view, 2, &sp, &slen) == HBI_OK && slen == 5u &&
+               memcmp(sp, "hello", 5u) == 0,
+           "token[2]=hello");
+    ASSERT(hbi_gguf_array_get_string(&tok_view, 3, &sp, &slen) == HBI_OK && slen == 6u &&
+               memcmp(sp, "world!", 6u) == 0,
+           "token[3]=world!");
+    ASSERT(hbi_gguf_array_get_string(&tok_view, 4, &sp, &slen) == HBI_ERR_INVALID_ARG,
+           "token[4] OOB rejected");
+
+    hbi_gguf_array_view sc_view;
+    ASSERT(hbi_load_session_gguf_array(session, "tokenizer.ggml.scores", &sc_view) == HBI_OK,
+           "scores view");
+    float sc2 = 0.0f;
+    ASSERT(hbi_gguf_array_get_f32(&sc_view, 2, &sc2) == HBI_OK && sc2 == 1.5f, "score[2]=1.5");
+
+    hbi_gguf_array_view tt_view;
+    ASSERT(hbi_load_session_gguf_array(session, "tokenizer.ggml.token_type", &tt_view) == HBI_OK,
+           "token_type view");
+    int32_t tt0 = 0;
+    ASSERT(hbi_gguf_array_get_i32(&tt_view, 0, &tt0) == HBI_OK && tt0 == 3, "token_type[0]=3");
+
+    hbi_gguf_array_view ba_view;
+    ASSERT(hbi_load_session_gguf_array(session, "test.bool_arr", &ba_view) == HBI_OK, "bool_arr");
+    bool bv = false;
+    ASSERT(hbi_gguf_array_get_bool(&ba_view, 2, &bv) == HBI_OK && bv, "bool_arr[2]=true");
+
+    /* Verify tensors, HF shapes, zero-copy mmap pointers, and fread fallback. */
+    const hbi_model_manifest *mf = hbi_load_session_manifest(session);
+    ASSERT(hbi_model_manifest_count(mf) == 3u, "3 tensors");
+
+    const hbi_tensor_entry *e0 = hbi_model_manifest_find(mf, "blk.0.attn_norm.weight");
+    const hbi_tensor_entry *e1 = hbi_model_manifest_find(mf, "blk.0.attn_q.weight");
+    const hbi_tensor_entry *e2 = hbi_model_manifest_find(mf, "blk.0.ffn_down.weight");
+    ASSERT(e0 && e1 && e2, "all 3 tensors found");
+    ASSERT(e0->dtype == HBI_DTYPE_FP32 && e0->byte_size == 32u && e0->shape.rank == 1u &&
+               e0->shape.dims[0] == 8,
+           "e0 shape/dtype/size");
+    ASSERT(e1->dtype == HBI_DTYPE_FP32 && e1->byte_size == 128u && e1->shape.rank == 2u &&
+               e1->shape.dims[0] == 4 && e1->shape.dims[1] == 8,
+           "e1 HF shape [out=4, in=8]");
+    ASSERT(e2->dtype == HBI_DTYPE_Q8_0 && e2->byte_size == 136u && e2->shape.rank == 2u &&
+               e2->shape.dims[0] == 2 && e2->shape.dims[1] == 64,
+           "e2 Q8_0 HF shape [out=2, in=64]");
+
+    const void *p0 = NULL, *p1 = NULL, *p2 = NULL;
+    ASSERT(hbi_load_session_tensor_data(session, e0, &p0) == HBI_OK &&
+               memcmp(p0, t0_vals, sizeof(t0_vals)) == 0,
+           "e0 zero-copy data matches");
+    ASSERT(hbi_load_session_tensor_data(session, e1, &p1) == HBI_OK &&
+               memcmp(p1, t1_vals, sizeof(t1_vals)) == 0,
+           "e1 zero-copy data matches");
+    ASSERT(hbi_load_session_tensor_data(session, e2, &p2) == HBI_OK &&
+               memcmp(p2, t2_vals, sizeof(t2_vals)) == 0,
+           "e2 Q8_0 zero-copy data matches");
+
+    uint8_t rbuf[136];
+    ASSERT(hbi_load_session_read_tensor(session, e2, rbuf, sizeof(rbuf)) == HBI_OK &&
+               memcmp(rbuf, t2_vals, sizeof(t2_vals)) == 0,
+           "e2 fread matches mmap");
+
+    hbi_model_load_session_destroy(session);
+    hbi_path_remove(path);
+
+    /* Also verify GGUF v2 accepted and split.count > 1 rejected cleanly. */
+    const char *v2_path = "test_tmp_v2.gguf";
+    b.len = 0;
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 2u); /* version 2 */
+    tgb_u64(&b, 0u);
+    tgb_u64(&b, 1u);
+    tgb_kv_header(&b, "general.name", HBI_GGUF_TYPE_STRING);
+    tgb_cstr(&b, "tiny-v2");
+    ASSERT(write_bytes_file(v2_path, b.data, b.len) == 0, "write v2 gguf");
+    hbi_load_options o2 = {.model_path = v2_path, .format_hint = HBI_MODEL_FORMAT_GGUF};
+    session = NULL;
+    ASSERT(hbi_model_load(&o2, hbi_allocator_system(), &session) == HBI_OK, "v2 loads");
+    ASSERT(strcmp(hbi_model_metadata_get(hbi_load_session_metadata(session), "general.name"),
+                  "tiny-v2") == 0,
+           "v2 metadata ok");
+    hbi_model_load_session_destroy(session);
+    hbi_path_remove(v2_path);
+
+    /* Split GGUF -> HBI_ERR_UNSUPPORTED. */
+    const char *split_path = "test_tmp_split.gguf";
+    b.len = 0;
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 3u);
+    tgb_u64(&b, 0u);
+    tgb_u64(&b, 1u);
+    tgb_kv_header(&b, "split.count", HBI_GGUF_TYPE_UINT16);
+    tgb_u16(&b, 4u);
+    ASSERT(write_bytes_file(split_path, b.data, b.len) == 0, "write split gguf");
+    hbi_load_options os = {.model_path = split_path, .format_hint = HBI_MODEL_FORMAT_GGUF};
+    session = NULL;
+    ASSERT(hbi_model_load(&os, hbi_allocator_system(), &session) == HBI_ERR_UNSUPPORTED,
+           "split gguf unsupported");
+    hbi_model_load_session_destroy(session);
+    hbi_path_remove(split_path);
+
+    free(b.data);
+    hbi_format_handler_registry_clear();
+    return 0;
+}
+
+static int test_gguf_corrupt(void) {
+    hbi_format_handler_registry_clear();
+    ASSERT(hbi_format_gguf_register() == HBI_OK, "register gguf");
+
+    const char *path = "test_tmp_corrupt.gguf";
+    hbi_load_options opts = {.model_path = path, .format_hint = HBI_MODEL_FORMAT_GGUF};
+    hbi_load_session *session = NULL;
+    char errbuf[256];
+
+    /* 1. Reject GGUF v1. */
+    test_gguf_buf b = {0};
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 1u);
+    tgb_u64(&b, 0u);
+    tgb_u64(&b, 0u);
+    ASSERT(write_bytes_file(path, b.data, b.len) == 0, "write v1");
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_UNSUPPORTED,
+           "v1 unsupported");
+    ASSERT(session == NULL, "v1 session NULL");
+
+    /* 2. Truncated header (12 bytes). */
+    ASSERT(write_bytes_file(path, b.data, 12u) == 0, "write trunc 12");
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "trunc 12 corrupt");
+    hbi_error_format(errbuf, sizeof(errbuf));
+    ASSERT(strstr(errbuf, "offset") != NULL, "trunc reports offset");
+
+    /* 3. Truncated mid-KV string. */
+    b.len = 0;
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 3u);
+    tgb_u64(&b, 0u);
+    tgb_u64(&b, 1u);
+    tgb_kv_header(&b, "general.name", HBI_GGUF_TYPE_STRING);
+    tgb_u64(&b, 100u); /* claims 100 bytes but only writes 4 */
+    tgb_append(&b, "abcd", 4);
+    ASSERT(write_bytes_file(path, b.data, b.len) == 0, "write trunc kv");
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "trunc kv corrupt");
+
+    /* 4. Huge tensor_count and huge array count. */
+    b.len = 0;
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 3u);
+    tgb_u64(&b, UINT64_C(0x7FFFFFFF));
+    tgb_u64(&b, 0u);
+    ASSERT(write_bytes_file(path, b.data, b.len) == 0, "write huge n_tensors");
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "huge n_tensors corrupt");
+
+    b.len = 0;
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 3u);
+    tgb_u64(&b, 0u);
+    tgb_u64(&b, 1u);
+    tgb_kv_header(&b, "tokenizer.ggml.tokens", HBI_GGUF_TYPE_ARRAY);
+    tgb_u32(&b, (uint32_t)HBI_GGUF_TYPE_STRING);
+    tgb_u64(&b, UINT64_C(10000000));
+    ASSERT(write_bytes_file(path, b.data, b.len) == 0, "write huge array count");
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "huge array count corrupt");
+
+    /* 5. Bad alignment (0 and non-power-of-two 12). */
+    b.len = 0;
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 3u);
+    tgb_u64(&b, 0u);
+    tgb_u64(&b, 1u);
+    tgb_kv_header(&b, "general.alignment", HBI_GGUF_TYPE_UINT32);
+    tgb_u32(&b, 0u);
+    ASSERT(write_bytes_file(path, b.data, b.len) == 0, "write zero alignment");
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "zero alignment corrupt");
+
+    b.len = 0;
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 3u);
+    tgb_u64(&b, 0u);
+    tgb_u64(&b, 1u);
+    tgb_kv_header(&b, "general.alignment", HBI_GGUF_TYPE_UINT32);
+    tgb_u32(&b, 12u);
+    ASSERT(write_bytes_file(path, b.data, b.len) == 0, "write non-pow2 alignment");
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "non-pow2 alignment corrupt");
+
+    /* 6. Tensor offset out of range & Q8_0 non-divisible dim. */
+    b.len = 0;
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 3u);
+    tgb_u64(&b, 1u);
+    tgb_u64(&b, 0u);
+    tgb_cstr(&b, "w");
+    tgb_u32(&b, 1u);
+    tgb_u64(&b, 4u);
+    tgb_u32(&b, 0u);   /* F32 -> 16 bytes */
+    tgb_u64(&b, 128u); /* offset past EOF */
+    tgb_pad_align(&b, 32u);
+    tgb_u32(&b, 0u);
+    tgb_u32(&b, 0u);
+    tgb_u32(&b, 0u);
+    tgb_u32(&b, 0u);
+    ASSERT(write_bytes_file(path, b.data, b.len) == 0, "write oob tensor offset");
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "oob tensor offset corrupt");
+
+    b.len = 0;
+    tgb_append(&b, "GGUF", 4);
+    tgb_u32(&b, 3u);
+    tgb_u64(&b, 1u);
+    tgb_u64(&b, 0u);
+    tgb_cstr(&b, "badq8");
+    tgb_u32(&b, 1u);
+    tgb_u64(&b, 33u); /* not multiple of Q8_0 block_size=32 */
+    tgb_u32(&b, 8u);  /* Q8_0 */
+    tgb_u64(&b, 0u);
+    tgb_pad_align(&b, 32u);
+    for (int i = 0; i < 64; ++i) {
+        tgb_u8(&b, 0u);
+    }
+    ASSERT(write_bytes_file(path, b.data, b.len) == 0, "write bad block dim");
+    ASSERT(hbi_model_load(&opts, hbi_allocator_system(), &session) == HBI_ERR_CORRUPT,
+           "bad block dim corrupt");
+
+    free(b.data);
+    hbi_path_remove(path);
+    hbi_format_handler_registry_clear();
+    return 0;
+}
+
 int main(void) {
     hbi_error_clear();
 
@@ -1135,6 +1666,8 @@ int main(void) {
     failures += test_sharded_errors();
     failures += test_hf_config_tiny_llama();
     failures += test_hf_config_variants();
+    failures += test_gguf_roundtrip();
+    failures += test_gguf_corrupt();
     failures += test_selftest();
 
     if (failures == 0) {

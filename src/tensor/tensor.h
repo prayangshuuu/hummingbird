@@ -71,19 +71,57 @@ typedef enum hbi_dtype {
     HBI_DTYPE_MXFP4, /* OCP microscaling FP4 (E2M1), 4 bits packed 2/byte, with a
                       * per-32-element shared E8M0 scale. Storable/indexable here;
                       * decoding to fp32 is the quant module's job (DD-036). */
-    HBI_DTYPE_COUNT  /* sentinel: number of dtypes (not a dtype) */
+    HBI_DTYPE_INT16, /* 16-bit signed integer (metadata/GGUF) */
+    HBI_DTYPE_INT32, /* 32-bit signed integer (indices/GGUF) */
+    HBI_DTYPE_INT64, /* 64-bit signed integer */
+    HBI_DTYPE_FP64,  /* 64-bit IEEE float */
+    /* Block-quantized formats (GGUF / ggml). Each block encodes block_size
+     * elements in type_size contiguous bytes. */
+    HBI_DTYPE_Q4_0,        /* 32 elems / 18 bytes */
+    HBI_DTYPE_Q4_1,        /* 32 elems / 20 bytes */
+    HBI_DTYPE_Q5_0,        /* 32 elems / 22 bytes */
+    HBI_DTYPE_Q5_1,        /* 32 elems / 24 bytes */
+    HBI_DTYPE_Q8_0,        /* 32 elems / 34 bytes */
+    HBI_DTYPE_Q8_1,        /* 32 elems / 36 bytes */
+    HBI_DTYPE_Q2_K,        /* 256 elems / 84 bytes */
+    HBI_DTYPE_Q3_K,        /* 256 elems / 110 bytes */
+    HBI_DTYPE_Q4_K,        /* 256 elems / 144 bytes */
+    HBI_DTYPE_Q5_K,        /* 256 elems / 176 bytes */
+    HBI_DTYPE_Q6_K,        /* 256 elems / 210 bytes */
+    HBI_DTYPE_Q8_K,        /* 256 elems / 292 bytes */
+    HBI_DTYPE_IQ2_XXS,     /* 256 elems / 66 bytes */
+    HBI_DTYPE_IQ2_XS,      /* 256 elems / 74 bytes */
+    HBI_DTYPE_IQ3_XXS,     /* 256 elems / 98 bytes */
+    HBI_DTYPE_IQ1_S,       /* 256 elems / 50 bytes */
+    HBI_DTYPE_IQ4_NL,      /* 32 elems / 18 bytes */
+    HBI_DTYPE_IQ3_S,       /* 256 elems / 110 bytes */
+    HBI_DTYPE_IQ2_S,       /* 256 elems / 82 bytes */
+    HBI_DTYPE_IQ4_XS,      /* 256 elems / 136 bytes */
+    HBI_DTYPE_IQ1_M,       /* 256 elems / 56 bytes */
+    HBI_DTYPE_TQ1_0,       /* 256 elems / 54 bytes */
+    HBI_DTYPE_TQ2_0,       /* 256 elems / 66 bytes */
+    HBI_DTYPE_MXFP4_BLOCK, /* GGUF MXFP4: 32 elems / 17 bytes (inline E8M0 + 16B packed E2M1) */
+    HBI_DTYPE_COUNT        /* sentinel: number of dtypes (not a dtype) */
 } hbi_dtype;
 
 /* Stable lower-case spelling ("fp32","int4",…). Never NULL; "invalid" for out-
  * of-range. Safe on any thread, cannot fail. */
 const char *hbi_dtype_str(hbi_dtype dt);
 
-/* Bits per element (fp32=32, int8=8, int4=4, int2=2). 0 for INVALID/COUNT.
- * Cannot fail. */
+/* Bits per element (fp32=32, int8=8, int4=4, int2=2). 0 for INVALID/COUNT and
+ * block-quantized formats whose per-element size is fractional. Cannot fail. */
 uint32_t hbi_dtype_bits(hbi_dtype dt);
 
+/* Elements per quantization block (1 for scalar/elementwise types, 32 or 256
+ * for block-quantized types). 0 for INVALID/COUNT. Cannot fail. */
+uint32_t hbi_dtype_block_size(hbi_dtype dt);
+
+/* Bytes per element (when block_size == 1 and not sub-byte) or bytes per block
+ * (for block-quantized types). 0 for sub-byte elementwise types and INVALID. */
+size_t hbi_dtype_type_size(hbi_dtype dt);
+
 /* Natural byte alignment for one element (fp32=4, fp16/bf16=2, int8=1; sub-byte
- * types report 1). 0 for invalid. Cannot fail. */
+ * and block-quantized types report 1). 0 for invalid. Cannot fail. */
 size_t hbi_dtype_align(hbi_dtype dt);
 
 /* True for a real, usable element type (excludes INVALID, COUNT, and — for
@@ -93,8 +131,11 @@ bool hbi_dtype_is_valid(hbi_dtype dt);
 /* True for FP8/NF4: describable but not yet backed by allocation/kernels. */
 bool hbi_dtype_is_reserved(hbi_dtype dt);
 
-/* True for sub-byte packed types (INT4, INT2, NF4). */
+/* True for sub-byte packed elementwise types (INT4, INT2, NF4, MXFP4). */
 bool hbi_dtype_is_sub_byte(hbi_dtype dt);
+
+/* True for block-quantized types with block_size > 1 (Q4_0, Q4_K, MXFP4_BLOCK, …). */
+bool hbi_dtype_is_block_quant(hbi_dtype dt);
 
 /* Packed byte count for `count` elements of `dt`, i.e. (count*bits + 7)/8.
  * Correctly handles sub-byte packing (never truncates bits/8 to 0). Writes

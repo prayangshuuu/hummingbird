@@ -307,6 +307,7 @@ hbi_status hbi_model_metadata_create(hbi_allocator *allocator, hbi_model_metadat
     if (!md) {
         return HBI_ERR_SET(HBI_ERR_OOM, 0, "metadata create: alloc failed");
     }
+    memset(md, 0, sizeof(*md));
     md->allocator = allocator;
     md->count = 0;
     md->capacity = HBI_METADATA_INITIAL_CAP;
@@ -324,11 +325,52 @@ void hbi_model_metadata_destroy(hbi_model_metadata *metadata) {
     if (!metadata) {
         return;
     }
-    if (metadata->pairs) {
-        hbi_free(metadata->allocator, metadata->pairs);
-    }
     hbi_allocator *a = metadata->allocator;
+    if (metadata->pairs) {
+        hbi_free(a, metadata->pairs);
+    }
+    if (metadata->long_pairs) {
+        for (uint32_t i = 0; i < metadata->long_count; ++i) {
+            if (metadata->long_pairs[i].value) {
+                hbi_free(a, metadata->long_pairs[i].value);
+            }
+        }
+        hbi_free(a, metadata->long_pairs);
+    }
+    if (metadata->gguf_arrays) {
+        for (uint32_t i = 0; i < metadata->gguf_array_count; ++i) {
+            if (metadata->gguf_arrays[i].string_offsets) {
+                hbi_free(a, metadata->gguf_arrays[i].string_offsets);
+            }
+        }
+        hbi_free(a, metadata->gguf_arrays);
+    }
     hbi_free(a, metadata);
+}
+
+static void metadata_remove_long_key(hbi_model_metadata *metadata, const char *key) {
+    for (uint32_t i = 0; i < metadata->long_count; ++i) {
+        if (strcmp(metadata->long_pairs[i].key, key) == 0) {
+            hbi_free(metadata->allocator, metadata->long_pairs[i].value);
+            if (i + 1u < metadata->long_count) {
+                metadata->long_pairs[i] = metadata->long_pairs[metadata->long_count - 1u];
+            }
+            metadata->long_count--;
+            return;
+        }
+    }
+}
+
+static void metadata_remove_short_key(hbi_model_metadata *metadata, const char *key) {
+    for (uint32_t i = 0; i < metadata->count; ++i) {
+        if (strcmp(metadata->pairs[i].key, key) == 0) {
+            if (i + 1u < metadata->count) {
+                metadata->pairs[i] = metadata->pairs[metadata->count - 1u];
+            }
+            metadata->count--;
+            return;
+        }
+    }
 }
 
 hbi_status hbi_model_metadata_set(hbi_model_metadata *metadata, const char *key,
@@ -342,6 +384,7 @@ hbi_status hbi_model_metadata_set(hbi_model_metadata *metadata, const char *key,
     if (strlen(value) >= HBI_METADATA_VALUE_MAX) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "metadata set: value too long");
     }
+    metadata_remove_long_key(metadata, key);
     /* Overwrite if key exists. */
     for (uint32_t i = 0; i < metadata->count; ++i) {
         if (strcmp(metadata->pairs[i].key, key) == 0) {
@@ -370,6 +413,107 @@ hbi_status hbi_model_metadata_set(hbi_model_metadata *metadata, const char *key,
     return HBI_OK;
 }
 
+hbi_status hbi_model_metadata_set_long(hbi_model_metadata *metadata, const char *key,
+                                       const char *value, size_t len) {
+    if (!metadata || !key || (!value && len > 0)) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "metadata set_long: NULL arg");
+    }
+    if (strlen(key) >= HBI_METADATA_KEY_MAX) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "metadata set_long: key too long");
+    }
+    if (len < HBI_METADATA_VALUE_MAX) {
+        char tmp[HBI_METADATA_VALUE_MAX];
+        if (len > 0) {
+            memcpy(tmp, value, len);
+        }
+        tmp[len] = '\0';
+        return hbi_model_metadata_set(metadata, key, tmp);
+    }
+    char *copy = (char *)hbi_alloc(metadata->allocator, len + 1u, 0, HBI_MEM_GENERAL);
+    if (!copy) {
+        return HBI_ERR_SET(HBI_ERR_OOM, 0, "metadata set_long: OOM");
+    }
+    memcpy(copy, value, len);
+    copy[len] = '\0';
+    metadata_remove_short_key(metadata, key);
+
+    for (uint32_t i = 0; i < metadata->long_count; ++i) {
+        if (strcmp(metadata->long_pairs[i].key, key) == 0) {
+            hbi_free(metadata->allocator, metadata->long_pairs[i].value);
+            metadata->long_pairs[i].value = copy;
+            return HBI_OK;
+        }
+    }
+    if (metadata->long_count >= metadata->long_capacity) {
+        uint32_t new_cap = metadata->long_capacity ? metadata->long_capacity * 2u : 8u;
+        hbi_metadata_long_pair *new_arr = (hbi_metadata_long_pair *)hbi_realloc(
+            metadata->allocator, metadata->long_pairs, sizeof(hbi_metadata_long_pair) * new_cap, 8,
+            HBI_MEM_GENERAL);
+        if (!new_arr) {
+            hbi_free(metadata->allocator, copy);
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "metadata set_long: realloc failed");
+        }
+        metadata->long_pairs = new_arr;
+        metadata->long_capacity = new_cap;
+    }
+    size_t klen = strlen(key);
+    memcpy(metadata->long_pairs[metadata->long_count].key, key, klen + 1u);
+    metadata->long_pairs[metadata->long_count].value = copy;
+    metadata->long_count++;
+    return HBI_OK;
+}
+
+hbi_status hbi_model_metadata_add_gguf_array(hbi_model_metadata *metadata, const char *key,
+                                             hbi_gguf_type elem_type, uint64_t count,
+                                             uint64_t payload_offset, uint64_t payload_bytes,
+                                             uint64_t *string_offsets_take) {
+    if (!metadata || !key || strlen(key) >= HBI_METADATA_KEY_MAX) {
+        if (metadata && string_offsets_take) {
+            hbi_free(metadata->allocator, string_offsets_take);
+        }
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "metadata add_gguf_array: bad arg");
+    }
+    /* Overwrite if key exists. */
+    for (uint32_t i = 0; i < metadata->gguf_array_count; ++i) {
+        if (strcmp(metadata->gguf_arrays[i].key, key) == 0) {
+            if (metadata->gguf_arrays[i].string_offsets) {
+                hbi_free(metadata->allocator, metadata->gguf_arrays[i].string_offsets);
+            }
+            metadata->gguf_arrays[i].elem_type = elem_type;
+            metadata->gguf_arrays[i].count = count;
+            metadata->gguf_arrays[i].payload_offset = payload_offset;
+            metadata->gguf_arrays[i].payload_bytes = payload_bytes;
+            metadata->gguf_arrays[i].string_offsets = string_offsets_take;
+            return HBI_OK;
+        }
+    }
+    if (metadata->gguf_array_count >= metadata->gguf_array_capacity) {
+        uint32_t new_cap = metadata->gguf_array_capacity ? metadata->gguf_array_capacity * 2u : 16u;
+        hbi_gguf_array_entry *new_arr = (hbi_gguf_array_entry *)hbi_realloc(
+            metadata->allocator, metadata->gguf_arrays, sizeof(hbi_gguf_array_entry) * new_cap, 8,
+            HBI_MEM_GENERAL);
+        if (!new_arr) {
+            if (string_offsets_take) {
+                hbi_free(metadata->allocator, string_offsets_take);
+            }
+            return HBI_ERR_SET(HBI_ERR_OOM, 0, "metadata add_gguf_array: realloc failed");
+        }
+        metadata->gguf_arrays = new_arr;
+        metadata->gguf_array_capacity = new_cap;
+    }
+    hbi_gguf_array_entry *dst = &metadata->gguf_arrays[metadata->gguf_array_count];
+    memset(dst, 0, sizeof(*dst));
+    size_t klen = strlen(key);
+    memcpy(dst->key, key, klen + 1u);
+    dst->elem_type = elem_type;
+    dst->count = count;
+    dst->payload_offset = payload_offset;
+    dst->payload_bytes = payload_bytes;
+    dst->string_offsets = string_offsets_take;
+    metadata->gguf_array_count++;
+    return HBI_OK;
+}
+
 const char *hbi_model_metadata_get(const hbi_model_metadata *metadata, const char *key) {
     if (!metadata || !key) {
         return NULL;
@@ -379,11 +523,16 @@ const char *hbi_model_metadata_get(const hbi_model_metadata *metadata, const cha
             return metadata->pairs[i].value;
         }
     }
+    for (uint32_t i = 0; i < metadata->long_count; ++i) {
+        if (strcmp(metadata->long_pairs[i].key, key) == 0) {
+            return metadata->long_pairs[i].value;
+        }
+    }
     return NULL;
 }
 
 uint32_t hbi_model_metadata_count(const hbi_model_metadata *metadata) {
-    return metadata ? metadata->count : 0;
+    return metadata ? (metadata->count + metadata->long_count) : 0;
 }
 
 hbi_status hbi_model_metadata_get_u32(const hbi_model_metadata *metadata, const char *key,
@@ -1149,6 +1298,139 @@ hbi_status hbi_load_session_read_tensor(const hbi_load_session *s, const hbi_ten
         return HBI_ERR_SET(HBI_ERR_STATE, 0, "load_session_read_tensor: missing shard or handler");
     }
     return s->handler->read_tensor_data(s->shards[e->shard_index].path, e, buf, buf_size);
+}
+
+static inline uint32_t model_read_le_u32(const uint8_t *p) {
+    return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static inline uint64_t model_read_le_u64(const uint8_t *p) {
+    return ((uint64_t)p[0]) | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) |
+           ((uint64_t)p[3] << 24) | ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+           ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+}
+
+hbi_status hbi_load_session_gguf_array(const hbi_load_session *session, const char *key,
+                                       hbi_gguf_array_view *out_view) {
+    if (!session || !key || !out_view) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "load_session_gguf_array: NULL arg");
+    }
+    memset(out_view, 0, sizeof(*out_view));
+    if (session->num_shards == 0 || !session->shards || !session->shards[0].map) {
+        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "load_session_gguf_array: session not mapped");
+    }
+    const hbi_model_metadata *md = session->metadata;
+    if (!md) {
+        return HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0, "load_session_gguf_array: missing '%s'", key);
+    }
+    const hbi_gguf_array_entry *found = NULL;
+    for (uint32_t i = 0; i < md->gguf_array_count; ++i) {
+        if (strcmp(md->gguf_arrays[i].key, key) == 0) {
+            found = &md->gguf_arrays[i];
+            break;
+        }
+    }
+    if (!found) {
+        return HBI_ERR_SETF(HBI_ERR_NOT_FOUND, 0, "load_session_gguf_array: key '%s' not found",
+                            key);
+    }
+    hbi_file_map *map = session->shards[0].map;
+    uint64_t map_size = hbi_file_map_size(map);
+    const uint8_t *base = (const uint8_t *)hbi_file_map_data(map);
+    if (!base || found->payload_offset > map_size ||
+        found->payload_bytes > map_size - found->payload_offset) {
+        return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
+                            "load_session_gguf_array: '%s' exceeds mapped file bounds", key);
+    }
+    out_view->elem_type = found->elem_type;
+    out_view->count = found->count;
+    out_view->data = found->count > 0 ? (const void *)(base + found->payload_offset) : NULL;
+    out_view->data_bytes = found->payload_bytes;
+    out_view->string_offsets = found->string_offsets;
+    out_view->mmap_base = base;
+    out_view->mmap_size = map_size;
+    return HBI_OK;
+}
+
+hbi_status hbi_gguf_array_get_string(const hbi_gguf_array_view *view, uint64_t index,
+                                     const char **out_ptr, size_t *out_len) {
+    if (!view || !out_ptr || !out_len) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "gguf_array_get_string: NULL arg");
+    }
+    if (view->elem_type != HBI_GGUF_TYPE_STRING) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "gguf_array_get_string: not a string array");
+    }
+    if (index >= view->count) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "gguf_array_get_string: index out of range");
+    }
+    if (!view->string_offsets || !view->mmap_base) {
+        return HBI_ERR_SET(HBI_ERR_STATE, 0, "gguf_array_get_string: missing string index");
+    }
+    uint64_t off = view->string_offsets[index];
+    if (off > view->mmap_size || view->mmap_size - off < 8u) {
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "gguf_array_get_string: header out of bounds");
+    }
+    uint64_t slen = model_read_le_u64(view->mmap_base + off);
+    if (slen > view->mmap_size - off - 8u || slen > (uint64_t)SIZE_MAX) {
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "gguf_array_get_string: string out of bounds");
+    }
+    *out_ptr = (const char *)(view->mmap_base + off + 8u);
+    *out_len = (size_t)slen;
+    return HBI_OK;
+}
+
+hbi_status hbi_gguf_array_get_f32(const hbi_gguf_array_view *view, uint64_t index, float *out) {
+    if (!view || !out || view->elem_type != HBI_GGUF_TYPE_FLOAT32 || index >= view->count ||
+        !view->data) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "gguf_array_get_f32: invalid arg/index/type");
+    }
+    uint64_t off = index * 4u;
+    if (off + 4u > view->data_bytes) {
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "gguf_array_get_f32: out of bounds");
+    }
+    uint32_t bits = model_read_le_u32((const uint8_t *)view->data + off);
+    memcpy(out, &bits, sizeof(*out));
+    return HBI_OK;
+}
+
+hbi_status hbi_gguf_array_get_i32(const hbi_gguf_array_view *view, uint64_t index, int32_t *out) {
+    if (!view || !out || view->elem_type != HBI_GGUF_TYPE_INT32 || index >= view->count ||
+        !view->data) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "gguf_array_get_i32: invalid arg/index/type");
+    }
+    uint64_t off = index * 4u;
+    if (off + 4u > view->data_bytes) {
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "gguf_array_get_i32: out of bounds");
+    }
+    uint32_t bits = model_read_le_u32((const uint8_t *)view->data + off);
+    memcpy(out, &bits, sizeof(*out));
+    return HBI_OK;
+}
+
+hbi_status hbi_gguf_array_get_u32(const hbi_gguf_array_view *view, uint64_t index, uint32_t *out) {
+    if (!view || !out || view->elem_type != HBI_GGUF_TYPE_UINT32 || index >= view->count ||
+        !view->data) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "gguf_array_get_u32: invalid arg/index/type");
+    }
+    uint64_t off = index * 4u;
+    if (off + 4u > view->data_bytes) {
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "gguf_array_get_u32: out of bounds");
+    }
+    *out = model_read_le_u32((const uint8_t *)view->data + off);
+    return HBI_OK;
+}
+
+hbi_status hbi_gguf_array_get_bool(const hbi_gguf_array_view *view, uint64_t index, bool *out) {
+    if (!view || !out || view->elem_type != HBI_GGUF_TYPE_BOOL || index >= view->count ||
+        !view->data) {
+        return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "gguf_array_get_bool: invalid arg/index/type");
+    }
+    if (index >= view->data_bytes) {
+        return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "gguf_array_get_bool: out of bounds");
+    }
+    *out = ((const uint8_t *)view->data)[index] != 0u;
+    return HBI_OK;
 }
 
 /* ── Load pipeline ───────────────────────────────────────────────────────── */

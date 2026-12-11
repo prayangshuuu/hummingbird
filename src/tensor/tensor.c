@@ -42,76 +42,87 @@ static bool mul_ovf_i64(int64_t a, int64_t b, int64_t *out) {
 
 /* ── Data types ────────────────────────────────────────────────────────────── */
 
+typedef struct hbi_dtype_desc {
+    const char *name;
+    uint32_t bits;       /* bits/elem for scalar or packed elementwise types; 0 for block-quant */
+    uint32_t block_size; /* 1 for elementwise, 32 or 256 for block-quant */
+    size_t type_size;    /* bytes per element or per block; 0 for sub-byte elementwise */
+    size_t align;        /* natural element alignment */
+    bool is_sub_byte;
+} hbi_dtype_desc;
+
+static const hbi_dtype_desc k_dtype_table[HBI_DTYPE_COUNT] = {
+    [HBI_DTYPE_INVALID] = {"invalid", 0u, 0u, 0u, 0u, false},
+    [HBI_DTYPE_FP32] = {"fp32", 32u, 1u, 4u, 4u, false},
+    [HBI_DTYPE_FP16] = {"fp16", 16u, 1u, 2u, 2u, false},
+    [HBI_DTYPE_BF16] = {"bf16", 16u, 1u, 2u, 2u, false},
+    [HBI_DTYPE_INT8] = {"int8", 8u, 1u, 1u, 1u, false},
+    [HBI_DTYPE_INT4] = {"int4", 4u, 1u, 0u, 1u, true},
+    [HBI_DTYPE_INT2] = {"int2", 2u, 1u, 0u, 1u, true},
+    [HBI_DTYPE_FP8] = {"fp8", 8u, 1u, 1u, 1u, false},
+    [HBI_DTYPE_NF4] = {"nf4", 4u, 1u, 0u, 1u, true},
+    [HBI_DTYPE_MXFP4] = {"mxfp4", 4u, 1u, 0u, 1u, true},
+    [HBI_DTYPE_INT16] = {"int16", 16u, 1u, 2u, 2u, false},
+    [HBI_DTYPE_INT32] = {"int32", 32u, 1u, 4u, 4u, false},
+    [HBI_DTYPE_INT64] = {"int64", 64u, 1u, 8u, 8u, false},
+    [HBI_DTYPE_FP64] = {"fp64", 64u, 1u, 8u, 8u, false},
+    [HBI_DTYPE_Q4_0] = {"q4_0", 0u, 32u, 18u, 1u, false},
+    [HBI_DTYPE_Q4_1] = {"q4_1", 0u, 32u, 20u, 1u, false},
+    [HBI_DTYPE_Q5_0] = {"q5_0", 0u, 32u, 22u, 1u, false},
+    [HBI_DTYPE_Q5_1] = {"q5_1", 0u, 32u, 24u, 1u, false},
+    [HBI_DTYPE_Q8_0] = {"q8_0", 0u, 32u, 34u, 1u, false},
+    [HBI_DTYPE_Q8_1] = {"q8_1", 0u, 32u, 36u, 1u, false},
+    [HBI_DTYPE_Q2_K] = {"q2_k", 0u, 256u, 84u, 1u, false},
+    [HBI_DTYPE_Q3_K] = {"q3_k", 0u, 256u, 110u, 1u, false},
+    [HBI_DTYPE_Q4_K] = {"q4_k", 0u, 256u, 144u, 1u, false},
+    [HBI_DTYPE_Q5_K] = {"q5_k", 0u, 256u, 176u, 1u, false},
+    [HBI_DTYPE_Q6_K] = {"q6_k", 0u, 256u, 210u, 1u, false},
+    [HBI_DTYPE_Q8_K] = {"q8_k", 0u, 256u, 292u, 1u, false},
+    [HBI_DTYPE_IQ2_XXS] = {"iq2_xxs", 0u, 256u, 66u, 1u, false},
+    [HBI_DTYPE_IQ2_XS] = {"iq2_xs", 0u, 256u, 74u, 1u, false},
+    [HBI_DTYPE_IQ3_XXS] = {"iq3_xxs", 0u, 256u, 98u, 1u, false},
+    [HBI_DTYPE_IQ1_S] = {"iq1_s", 0u, 256u, 50u, 1u, false},
+    [HBI_DTYPE_IQ4_NL] = {"iq4_nl", 0u, 32u, 18u, 1u, false},
+    [HBI_DTYPE_IQ3_S] = {"iq3_s", 0u, 256u, 110u, 1u, false},
+    [HBI_DTYPE_IQ2_S] = {"iq2_s", 0u, 256u, 82u, 1u, false},
+    [HBI_DTYPE_IQ4_XS] = {"iq4_xs", 0u, 256u, 136u, 1u, false},
+    [HBI_DTYPE_IQ1_M] = {"iq1_m", 0u, 256u, 56u, 1u, false},
+    [HBI_DTYPE_TQ1_0] = {"tq1_0", 0u, 256u, 54u, 1u, false},
+    [HBI_DTYPE_TQ2_0] = {"tq2_0", 0u, 256u, 66u, 1u, false},
+    [HBI_DTYPE_MXFP4_BLOCK] = {"mxfp4_block", 0u, 32u, 17u, 1u, false},
+};
+
 const char *hbi_dtype_str(hbi_dtype dt) {
-    switch (dt) {
-    case HBI_DTYPE_FP32:
-        return "fp32";
-    case HBI_DTYPE_FP16:
-        return "fp16";
-    case HBI_DTYPE_BF16:
-        return "bf16";
-    case HBI_DTYPE_INT8:
-        return "int8";
-    case HBI_DTYPE_INT4:
-        return "int4";
-    case HBI_DTYPE_INT2:
-        return "int2";
-    case HBI_DTYPE_FP8:
-        return "fp8";
-    case HBI_DTYPE_NF4:
-        return "nf4";
-    case HBI_DTYPE_MXFP4:
-        return "mxfp4";
-    case HBI_DTYPE_INVALID:
-    case HBI_DTYPE_COUNT:
-        break;
+    if (dt > HBI_DTYPE_INVALID && dt < HBI_DTYPE_COUNT) {
+        return k_dtype_table[dt].name;
     }
     return "invalid";
 }
 
 uint32_t hbi_dtype_bits(hbi_dtype dt) {
-    switch (dt) {
-    case HBI_DTYPE_FP32:
-        return 32u;
-    case HBI_DTYPE_FP16:
-    case HBI_DTYPE_BF16:
-        return 16u;
-    case HBI_DTYPE_INT8:
-    case HBI_DTYPE_FP8:
-        return 8u;
-    case HBI_DTYPE_INT4:
-    case HBI_DTYPE_NF4:
-        return 4u;
-    case HBI_DTYPE_INT2:
-        return 2u;
-    case HBI_DTYPE_MXFP4:
-        return 4u; /* E2M1 element, 4 bits packed 2/byte */
-    case HBI_DTYPE_INVALID:
-    case HBI_DTYPE_COUNT:
-        break;
+    if (dt > HBI_DTYPE_INVALID && dt < HBI_DTYPE_COUNT) {
+        return k_dtype_table[dt].bits;
+    }
+    return 0u;
+}
+
+uint32_t hbi_dtype_block_size(hbi_dtype dt) {
+    if (dt > HBI_DTYPE_INVALID && dt < HBI_DTYPE_COUNT) {
+        return k_dtype_table[dt].block_size;
+    }
+    return 0u;
+}
+
+size_t hbi_dtype_type_size(hbi_dtype dt) {
+    if (dt > HBI_DTYPE_INVALID && dt < HBI_DTYPE_COUNT) {
+        return k_dtype_table[dt].type_size;
     }
     return 0u;
 }
 
 size_t hbi_dtype_align(hbi_dtype dt) {
-    switch (dt) {
-    case HBI_DTYPE_FP32:
-        return 4u;
-    case HBI_DTYPE_FP16:
-    case HBI_DTYPE_BF16:
-        return 2u;
-    case HBI_DTYPE_INT8:
-    case HBI_DTYPE_FP8:
-        return 1u;
-    case HBI_DTYPE_INT4:
-    case HBI_DTYPE_INT2:
-    case HBI_DTYPE_NF4:
-        return 1u; /* sub-byte types report 1 */
-    case HBI_DTYPE_MXFP4:
-        return 1u; /* sub-byte packed 2/byte; byte-addressed */
-    case HBI_DTYPE_INVALID:
-    case HBI_DTYPE_COUNT:
-        break;
+    if (dt > HBI_DTYPE_INVALID && dt < HBI_DTYPE_COUNT) {
+        return k_dtype_table[dt].align;
     }
     return 0u;
 }
@@ -125,8 +136,14 @@ bool hbi_dtype_is_valid(hbi_dtype dt) {
 }
 
 bool hbi_dtype_is_sub_byte(hbi_dtype dt) {
-    return dt == HBI_DTYPE_INT4 || dt == HBI_DTYPE_INT2 || dt == HBI_DTYPE_NF4 ||
-           dt == HBI_DTYPE_MXFP4;
+    if (dt > HBI_DTYPE_INVALID && dt < HBI_DTYPE_COUNT) {
+        return k_dtype_table[dt].is_sub_byte;
+    }
+    return false;
+}
+
+bool hbi_dtype_is_block_quant(hbi_dtype dt) {
+    return hbi_dtype_block_size(dt) > 1u;
 }
 
 hbi_status hbi_dtype_packed_nbytes(hbi_dtype dt, int64_t count, size_t *out) {
@@ -136,6 +153,22 @@ hbi_status hbi_dtype_packed_nbytes(hbi_dtype dt, int64_t count, size_t *out) {
     if (!hbi_dtype_is_valid(dt) || count < 0) {
         return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0, "packed_nbytes: bad dtype %d or count %lld",
                             (int)dt, (long long)count);
+    }
+    uint32_t blck = hbi_dtype_block_size(dt);
+    size_t tsz = hbi_dtype_type_size(dt);
+    if (blck > 1u) {
+        if (count % (int64_t)blck != 0) {
+            return HBI_ERR_SETF(HBI_ERR_CORRUPT, 0,
+                                "packed_nbytes: count %lld not divisible by block size %u (%s)",
+                                (long long)count, blck, hbi_dtype_str(dt));
+        }
+        int64_t nblocks = count / (int64_t)blck;
+        int64_t total_bytes = 0;
+        if (!mul_ovf_i64(nblocks, (int64_t)tsz, &total_bytes)) {
+            return HBI_ERR_SET(HBI_ERR_CORRUPT, 0, "packed_nbytes: block byte-count overflow");
+        }
+        *out = (size_t)total_bytes;
+        return HBI_OK;
     }
     int64_t bits = (int64_t)hbi_dtype_bits(dt);
     int64_t total_bits = 0;
@@ -562,9 +595,9 @@ hbi_status hbi_tensor_clone(const hbi_tensor *src, hbi_tensor *out) {
     }
     if (src->contiguous) {
         memcpy(out->data, src->data, out->nbytes);
-    } else if (hbi_dtype_is_sub_byte(src->dtype)) {
+    } else if (hbi_dtype_is_sub_byte(src->dtype) || hbi_dtype_is_block_quant(src->dtype)) {
         hbi_tensor_destroy(out);
-        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "tensor_clone: non-contiguous sub-byte source");
+        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "tensor_clone: non-contiguous packed source");
     } else {
         strided_copy_bytes(src, out, hbi_dtype_bits(src->dtype) / 8u);
     }
@@ -600,9 +633,8 @@ hbi_status hbi_tensor_copy_into(const hbi_tensor *src, hbi_tensor *dst) {
         memcpy(dst->data, src->data, bytes);
         return HBI_OK;
     }
-    if (hbi_dtype_is_sub_byte(src->dtype)) {
-        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
-                           "tensor_copy_into: non-contiguous sub-byte copy");
+    if (hbi_dtype_is_sub_byte(src->dtype) || hbi_dtype_is_block_quant(src->dtype)) {
+        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "tensor_copy_into: non-contiguous packed copy");
     }
     strided_copy_bytes(src, dst, hbi_dtype_bits(src->dtype) / 8u);
     return HBI_OK;
@@ -729,6 +761,9 @@ hbi_status hbi_tensor_slice(const hbi_tensor *parent, uint32_t axis, int64_t sta
                             (long long)start, (long long)(start + count), (long long)dim);
     }
     int64_t elem_off = start * parent->strides.stride[axis];
+    if (hbi_dtype_is_block_quant(parent->dtype)) {
+        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "tensor_slice: block-quant dtype");
+    }
     if (hbi_dtype_is_sub_byte(parent->dtype)) {
         int64_t bit_off = elem_off * (int64_t)hbi_dtype_bits(parent->dtype);
         if (bit_off % 8 != 0) {
@@ -766,6 +801,9 @@ hbi_status hbi_tensor_subtensor(const hbi_tensor *parent, const int64_t *starts,
         }
         elem_off += starts[i] * parent->strides.stride[i];
     }
+    if (hbi_dtype_is_block_quant(parent->dtype)) {
+        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "tensor_subtensor: block-quant dtype");
+    }
     if (hbi_dtype_is_sub_byte(parent->dtype)) {
         int64_t bit_off = elem_off * (int64_t)hbi_dtype_bits(parent->dtype);
         if (bit_off % 8 != 0) {
@@ -794,8 +832,9 @@ hbi_status hbi_tensor_transpose(const hbi_tensor *parent, uint32_t axis_a, uint3
     if (axis_a >= parent->shape.rank || axis_b >= parent->shape.rank) {
         return HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "tensor_transpose: axis out of range");
     }
-    if (hbi_dtype_is_sub_byte(parent->dtype) && axis_a != axis_b) {
-        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "tensor_transpose: sub-byte dtype");
+    if ((hbi_dtype_is_sub_byte(parent->dtype) || hbi_dtype_is_block_quant(parent->dtype)) &&
+        axis_a != axis_b) {
+        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "tensor_transpose: packed/block-quant dtype");
     }
     view_seed(parent, out);
     int64_t td = out->shape.dims[axis_a];
@@ -828,8 +867,10 @@ hbi_status hbi_tensor_permute(const hbi_tensor *parent, const uint32_t *perm, ui
             identity = false;
         }
     }
-    if (hbi_dtype_is_sub_byte(parent->dtype) && !identity) {
-        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0, "tensor_permute: sub-byte non-identity");
+    if ((hbi_dtype_is_sub_byte(parent->dtype) || hbi_dtype_is_block_quant(parent->dtype)) &&
+        !identity) {
+        return HBI_ERR_SET(HBI_ERR_UNSUPPORTED, 0,
+                           "tensor_permute: packed/block-quant non-identity");
     }
     view_seed(parent, out);
     for (uint32_t i = 0; i < n; ++i) {

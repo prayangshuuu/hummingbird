@@ -69,9 +69,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
      * already registered (the normal production state). */
     static int handlers_registered = 0;
     if (!handlers_registered) {
-        /* Safetensors handler (implemented). */
+        /* Register both Safetensors and GGUF handlers. */
         hbi_format_safetensors_register();
-        /* GGUF handler will be registered when implemented. */
+        hbi_format_gguf_register();
         handlers_registered = 1;
     }
 
@@ -95,9 +95,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             const hbi_model_manifest *m = hbi_load_session_manifest(session);
             if (m) {
                 uint32_t count = hbi_model_manifest_count(m);
-                /* Iterate entries to exercise the manifest memory fully. */
+                /* Iterate entries and exercise mmap resolution. */
                 for (uint32_t i = 0; i < count; ++i) {
-                    (void)hbi_model_manifest_entry(m, i);
+                    const hbi_tensor_entry *e = hbi_model_manifest_entry(m, i);
+                    if (e) {
+                        const void *p = NULL;
+                        (void)hbi_load_session_tensor_data(session, e, &p);
+                    }
+                }
+            }
+            hbi_gguf_array_view tokens;
+            if (hbi_load_session_gguf_array(session, "tokenizer.ggml.tokens", &tokens) == HBI_OK) {
+                for (uint64_t i = 0; i < tokens.count && i < 16u; ++i) {
+                    const char *sp = NULL;
+                    size_t slen = 0;
+                    (void)hbi_gguf_array_get_string(&tokens, i, &sp, &slen);
                 }
             }
             const hbi_model_metadata *md = hbi_load_session_metadata(session);
@@ -115,6 +127,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         memset(&opts, 0, sizeof(opts));
         opts.model_path = path;
         opts.format_hint = HBI_MODEL_FORMAT_UNKNOWN;
+        opts.flags = HBI_LOAD_STRICT;
+
+        hbi_load_session *session = NULL;
+        (void)hbi_model_load(&opts, hbi_allocator_system(), &session);
+        hbi_model_load_session_destroy(session);
+    }
+
+    /* Exercise explicit GGUF format hint directly (even without magic match). */
+    {
+        hbi_load_options opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.model_path = path;
+        opts.format_hint = HBI_MODEL_FORMAT_GGUF;
         opts.flags = HBI_LOAD_STRICT;
 
         hbi_load_session *session = NULL;

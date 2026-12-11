@@ -50,6 +50,38 @@ static void test_packed_nbytes(void) {
     /* 3 int2 = ceil(6/8) = 1 byte. */
     HBI_CHECK(hbi_dtype_packed_nbytes(HBI_DTYPE_INT2, 3, &nb) == HBI_OK);
     HBI_CHECK_EQ_INT(nb, 1);
+    /* Block-quantized dtypes: Q4_0, Q8_0, Q2_K..Q8_K, MXFP4_BLOCK. */
+    HBI_CHECK_STR_EQ(hbi_dtype_str(HBI_DTYPE_Q4_0), "q4_0");
+    HBI_CHECK_STR_EQ(hbi_dtype_str(HBI_DTYPE_Q4_K), "q4_k");
+    HBI_CHECK_STR_EQ(hbi_dtype_str(HBI_DTYPE_MXFP4_BLOCK), "mxfp4_block");
+    HBI_CHECK_EQ_INT(hbi_dtype_block_size(HBI_DTYPE_FP32), 1);
+    HBI_CHECK_EQ_INT(hbi_dtype_type_size(HBI_DTYPE_FP32), 4);
+    HBI_CHECK_EQ_INT(hbi_dtype_block_size(HBI_DTYPE_Q4_0), 32);
+    HBI_CHECK_EQ_INT(hbi_dtype_type_size(HBI_DTYPE_Q4_0), 18);
+    HBI_CHECK_EQ_INT(hbi_dtype_block_size(HBI_DTYPE_Q8_0), 32);
+    HBI_CHECK_EQ_INT(hbi_dtype_type_size(HBI_DTYPE_Q8_0), 34);
+    HBI_CHECK_EQ_INT(hbi_dtype_block_size(HBI_DTYPE_Q2_K), 256);
+    HBI_CHECK_EQ_INT(hbi_dtype_type_size(HBI_DTYPE_Q2_K), 84);
+    HBI_CHECK_EQ_INT(hbi_dtype_block_size(HBI_DTYPE_Q3_K), 256);
+    HBI_CHECK_EQ_INT(hbi_dtype_type_size(HBI_DTYPE_Q3_K), 110);
+    HBI_CHECK_EQ_INT(hbi_dtype_block_size(HBI_DTYPE_Q4_K), 256);
+    HBI_CHECK_EQ_INT(hbi_dtype_type_size(HBI_DTYPE_Q4_K), 144);
+    HBI_CHECK_EQ_INT(hbi_dtype_block_size(HBI_DTYPE_Q5_K), 256);
+    HBI_CHECK_EQ_INT(hbi_dtype_type_size(HBI_DTYPE_Q5_K), 176);
+    HBI_CHECK_EQ_INT(hbi_dtype_block_size(HBI_DTYPE_Q6_K), 256);
+    HBI_CHECK_EQ_INT(hbi_dtype_type_size(HBI_DTYPE_Q6_K), 210);
+    HBI_CHECK_EQ_INT(hbi_dtype_block_size(HBI_DTYPE_Q8_K), 256);
+    HBI_CHECK_EQ_INT(hbi_dtype_type_size(HBI_DTYPE_Q8_K), 292);
+    HBI_CHECK_EQ_INT(hbi_dtype_block_size(HBI_DTYPE_MXFP4_BLOCK), 32);
+    HBI_CHECK_EQ_INT(hbi_dtype_type_size(HBI_DTYPE_MXFP4_BLOCK), 17);
+    HBI_CHECK(hbi_dtype_is_block_quant(HBI_DTYPE_Q8_0));
+    HBI_CHECK(!hbi_dtype_is_block_quant(HBI_DTYPE_FP16));
+    /* Block packed nbytes + non-multiple rejection. */
+    HBI_CHECK_EQ_INT(hbi_dtype_packed_nbytes(HBI_DTYPE_Q8_0, 64, &nb), HBI_OK);
+    HBI_CHECK_EQ_INT(nb, 68);
+    HBI_CHECK_EQ_INT(hbi_dtype_packed_nbytes(HBI_DTYPE_Q4_K, 256, &nb), HBI_OK);
+    HBI_CHECK_EQ_INT(nb, 144);
+    HBI_CHECK_EQ_INT(hbi_dtype_packed_nbytes(HBI_DTYPE_Q8_0, 33, &nb), HBI_ERR_CORRUPT);
     /* Errors: NULL out, bad dtype, negative count. */
     HBI_CHECK(hbi_dtype_packed_nbytes(HBI_DTYPE_FP32, 10, NULL) == HBI_ERR_INVALID_ARG);
     HBI_CHECK(hbi_dtype_packed_nbytes(HBI_DTYPE_INVALID, 10, &nb) == HBI_ERR_INVALID_ARG);

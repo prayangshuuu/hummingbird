@@ -260,6 +260,57 @@ hbi_status hbi_load_session_tensor_data(const hbi_load_session *s, const hbi_ten
 hbi_status hbi_load_session_read_tensor(const hbi_load_session *s, const hbi_tensor_entry *e,
                                         void *buf, size_t buf_size);
 
+/* ── GGUF metadata array views ───────────────────────────────────────────── */
+
+/* GGUF metadata value types per the GGUF v2/v3 specification. */
+typedef enum hbi_gguf_type {
+    HBI_GGUF_TYPE_UINT8 = 0,
+    HBI_GGUF_TYPE_INT8 = 1,
+    HBI_GGUF_TYPE_UINT16 = 2,
+    HBI_GGUF_TYPE_INT16 = 3,
+    HBI_GGUF_TYPE_UINT32 = 4,
+    HBI_GGUF_TYPE_INT32 = 5,
+    HBI_GGUF_TYPE_FLOAT32 = 6,
+    HBI_GGUF_TYPE_BOOL = 7,
+    HBI_GGUF_TYPE_STRING = 8,
+    HBI_GGUF_TYPE_ARRAY = 9,
+    HBI_GGUF_TYPE_UINT64 = 10,
+    HBI_GGUF_TYPE_INT64 = 11,
+    HBI_GGUF_TYPE_FLOAT64 = 12,
+    HBI_GGUF_TYPE_COUNT
+} hbi_gguf_type;
+
+/* Zero-copy view into a GGUF metadata array backed by the session's mmap.
+ * Lifetime matches the owning hbi_load_session. */
+typedef struct hbi_gguf_array_view {
+    hbi_gguf_type elem_type;
+    uint64_t count;
+    const void *data;               /* pointer to serialized element 0 in mmap (NULL if empty) */
+    uint64_t data_bytes;            /* serialized byte length of the array payload */
+    const uint64_t *string_offsets; /* per-element mmap offsets for STRING arrays; else NULL */
+    const uint8_t *mmap_base;       /* shard 0 mapped base pointer */
+    uint64_t mmap_size;             /* shard 0 mapped size */
+} hbi_gguf_array_view;
+
+/* Look up a GGUF metadata array by key (e.g. "tokenizer.ggml.tokens") and
+ * populate `out_view` pointing directly into the mmap without copying payload.
+ * Returns HBI_ERR_NOT_FOUND if `key` is absent or HBI_ERR_UNSUPPORTED if the
+ * session has no mmap. */
+hbi_status hbi_load_session_gguf_array(const hbi_load_session *session, const char *key,
+                                       hbi_gguf_array_view *out_view);
+
+/* Access item `index` of a STRING array view without copying or allocating.
+ * Note: *out_ptr points into the GGUF mmap and is NOT null-terminated; use
+ * *out_len for exact string length. */
+hbi_status hbi_gguf_array_get_string(const hbi_gguf_array_view *view, uint64_t index,
+                                     const char **out_ptr, size_t *out_len);
+
+/* Typed scalar element accessors (alignment-safe reads from mmap). */
+hbi_status hbi_gguf_array_get_f32(const hbi_gguf_array_view *view, uint64_t index, float *out);
+hbi_status hbi_gguf_array_get_i32(const hbi_gguf_array_view *view, uint64_t index, int32_t *out);
+hbi_status hbi_gguf_array_get_u32(const hbi_gguf_array_view *view, uint64_t index, uint32_t *out);
+hbi_status hbi_gguf_array_get_bool(const hbi_gguf_array_view *view, uint64_t index, bool *out);
+
 /* ── Module identity / self-test ─────────────────────────────────────────── */
 
 const char *hbi_model_name(void);

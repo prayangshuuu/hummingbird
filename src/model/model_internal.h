@@ -29,12 +29,43 @@ typedef struct hbi_metadata_pair {
     char value[HBI_METADATA_VALUE_MAX];
 } hbi_metadata_pair;
 
+typedef struct hbi_metadata_long_pair {
+    char key[HBI_METADATA_KEY_MAX];
+    char *value;
+} hbi_metadata_long_pair;
+
+typedef struct hbi_gguf_array_entry {
+    char key[HBI_METADATA_KEY_MAX];
+    hbi_gguf_type elem_type;
+    uint64_t count;
+    uint64_t payload_offset;  /* byte offset of element 0 in shard 0 mmap */
+    uint64_t payload_bytes;   /* total byte span of array payload */
+    uint64_t *string_offsets; /* count offsets from mmap base (STRING arrays only) */
+} hbi_gguf_array_entry;
+
 struct hbi_model_metadata {
     hbi_allocator *allocator;
     hbi_metadata_pair *pairs;
     uint32_t count;
     uint32_t capacity;
+    hbi_metadata_long_pair *long_pairs;
+    uint32_t long_count;
+    uint32_t long_capacity;
+    hbi_gguf_array_entry *gguf_arrays;
+    uint32_t gguf_array_count;
+    uint32_t gguf_array_capacity;
 };
+
+/* Store an oversized string scalar (> HBI_METADATA_VALUE_MAX - 1, e.g. chat_template). */
+hbi_status hbi_model_metadata_set_long(hbi_model_metadata *metadata, const char *key,
+                                       const char *value, size_t len);
+
+/* Register a GGUF metadata array view entry. Takes ownership of `string_offsets_take`
+ * (freed on metadata destroy or error). */
+hbi_status hbi_model_metadata_add_gguf_array(hbi_model_metadata *metadata, const char *key,
+                                             hbi_gguf_type elem_type, uint64_t count,
+                                             uint64_t payload_offset, uint64_t payload_bytes,
+                                             uint64_t *string_offsets_take);
 
 /* ── Load session ────────────────────────────────────────────────────────── */
 
