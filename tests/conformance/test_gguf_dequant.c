@@ -73,6 +73,13 @@ static int check_gguf_against_json(const char *gguf_path, const char *json_path)
             failures++;
             continue;
         }
+        uint32_t blk = hbi_dtype_block_size(e->dtype);
+        if (blk > 1u && (count % (int64_t)blk) != 0) {
+            fprintf(stderr, "FAIL: tensor '%s' count %lld not divisible by block size %u\n", name,
+                    (long long)count, blk);
+            failures++;
+            continue;
+        }
         const void *ptr = NULL;
         if (hbi_load_session_tensor_data(session, e, &ptr) != HBI_OK || !ptr) {
             fprintf(stderr, "FAIL: mmap failed for tensor '%s'\n", name);
@@ -145,6 +152,14 @@ int main(int argc, char **argv) {
          "tests/conformance/expected_gguf_q5_0.json"},
         {"qwen2.5-0.5b-instruct-gguf/qwen2.5-0.5b-instruct-q8_0.gguf",
          "tests/conformance/expected_gguf_q8_0.json"},
+        {"qwen2.5-0.5b-instruct-gguf/qwen2.5-0.5b-instruct-q2_k.gguf",
+         "tests/conformance/expected_gguf_q2_k.json"},
+        {"qwen2.5-0.5b-instruct-gguf/qwen2.5-0.5b-instruct-q3_k_m.gguf",
+         "tests/conformance/expected_gguf_q3_k_m.json"},
+        {"qwen2.5-0.5b-instruct-gguf/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+         "tests/conformance/expected_gguf_q4_k_m.json"},
+        {"qwen2.5-0.5b-instruct-gguf/qwen2.5-0.5b-instruct-q5_k_m.gguf",
+         "tests/conformance/expected_gguf_q5_k_m.json"},
     };
     int ran = 0;
     int failures = 0;

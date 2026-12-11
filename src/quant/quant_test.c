@@ -251,6 +251,205 @@ static void test_legacy_hand_blocks(void) {
               HBI_ERR_INVALID_ARG);
 }
 
+static void test_kquant_scale_min_k4(void) {
+    /* Hand-pack 8 6-bit scales sc[0..7] and 8 6-bit mins mn[0..7] into 12 bytes
+     * per ggml get_scale_min_k4 layout and verify roundtrip unpacking. */
+    const uint8_t want_sc[8] = {5, 19, 37, 63, 12, 29, 44, 58};
+    const uint8_t want_mn[8] = {3, 21, 40, 61, 9, 31, 47, 52};
+    uint8_t packed[12] = {0};
+
+    for (int j = 0; j < 4; ++j) {
+        packed[j] =
+            (uint8_t)(((uint32_t)want_sc[j] & 63u) | ((uint32_t)(want_sc[j + 4] >> 4) << 6));
+        packed[j + 4] =
+            (uint8_t)(((uint32_t)want_mn[j] & 63u) | ((uint32_t)(want_mn[j + 4] >> 4) << 6));
+        packed[j + 8] = (uint8_t)(((uint32_t)want_sc[j + 4] & 0x0Fu) |
+                                  (((uint32_t)want_mn[j + 4] & 0x0Fu) << 4));
+    }
+
+    for (int j = 0; j < 8; ++j) {
+        uint8_t d = 0, m = 0;
+        hbi_get_scale_min_k4(j, packed, &d, &m);
+        HBI_CHECK_EQ_INT(d, want_sc[j]);
+        HBI_CHECK_EQ_INT(m, want_mn[j]);
+    }
+}
+
+static void test_kquant_hand_blocks(void) {
+    float out[256] = {0};
+
+    /* 1. Q2_K (84 bytes): d=0.5 (0x3800), dmin=0.25 (0x3400).
+     * scales[is] = low 4 bits scale (is%4 + 1), high 4 bits min (1). */
+    {
+        uint8_t blk[84] = {0};
+        for (int is = 0; is < 16; ++is) {
+            uint8_t sc = (uint8_t)((is % 4) + 1);
+            uint8_t mn = 1u;
+            blk[is] = (uint8_t)(sc | (mn << 4));
+        }
+        /* All 2-bit quants set to: shift0=0, shift2=1, shift4=2, shift6=3 (0b11100100 = 0xE4). */
+        memset(blk + 16, 0xE4u, 64u);
+        blk[80] = 0x00u;
+        blk[81] = 0x38u; /* d = 0.5 */
+        blk[82] = 0x00u;
+        blk[83] = 0x34u; /* dmin = 0.25 */
+        HBI_CHECK_EQ_INT(hbi_quant_dequantize_to_fp32(HBI_DTYPE_Q2_K, blk, 256, NULL, out), HBI_OK);
+        for (int idx = 0; idx < 256; ++idx) {
+            int sub = idx / 16;
+            int chunk_pass = (idx % 128) / 32; /* 0..3 -> q2 == chunk_pass */
+            float expected = 0.5f * (float)((sub % 4) + 1) * (float)chunk_pass - 0.25f * 1.0f;
+            HBI_CHECK(approx(out[idx], expected, 1e-6f));
+        }
+    }
+
+    /* 2. Q3_K (110 bytes): d=0.25 (0x3400), hmask=0x55 (even bits 1, odd bits 0 -> 0 / -4),
+     * qs=0xE4 (pass 0..3 -> q2 = 0..3), packed scales[12] encoding constant 34 -> sc = +2. */
+    {
+        uint8_t blk[110] = {0};
+        memset(blk, 0x55u, 32u); /* bits 0,2,4,6 set; bits 1,3,5,7 clear */
+        memset(blk + 32u, 0xE4u, 64u);
+        /* 6-bit value 34 (0x22): low4 = 2, high2 = 2 -> bytes 0..7 = 0x22, bytes 8..11 = 0xAA */
+        memset(blk + 96u, 0x22u, 8u);
+        memset(blk + 104u, 0xAAu, 4u);
+        blk[108] = 0x00u;
+        blk[109] = 0x34u; /* d = 0.25 */
+        HBI_CHECK_EQ_INT(hbi_quant_dequantize_to_fp32(HBI_DTYPE_Q3_K, blk, 256, NULL, out), HBI_OK);
+        for (int idx = 0; idx < 256; ++idx) {
+            int chunk_pass = (idx % 128) / 32;
+            int bit_idx = (idx >= 128 ? 4 : 0) + chunk_pass;
+            int sub = ((0x55u >> bit_idx) & 1u) ? 0 : 4;
+            float expected = 0.25f * 2.0f * (float)(chunk_pass - sub);
+            HBI_CHECK(approx(out[idx], expected, 1e-6f));
+        }
+    }
+
+    /* 3. Q4_K (144 bytes): d=0.5 (0x3800), dmin=0.25 (0x3400),
+     * scales sub-block j -> sc=j+1, mn=1; qs[l] low=(l%8), high=((l%8)+3). */
+    {
+        uint8_t blk[144] = {0};
+        blk[0] = 0x00u;
+        blk[1] = 0x38u; /* d = 0.5 */
+        blk[2] = 0x00u;
+        blk[3] = 0x34u; /* dmin = 0.25 */
+        for (int j = 0; j < 4; ++j) {
+            uint8_t sc0 = (uint8_t)(j + 1);
+            uint8_t sc1 = (uint8_t)(j + 5);
+            blk[4 + j] = sc0; /* sc1 < 16 */
+            blk[8 + j] = 1u;  /* mn0 = 1, mn1 = 1 (< 16) */
+            blk[12 + j] = (uint8_t)((sc1 & 0x0Fu) | (1u << 4));
+        }
+        for (int l = 0; l < 128; ++l) {
+            uint8_t lo = (uint8_t)(l % 8);
+            uint8_t hi = (uint8_t)(lo + 3u);
+            blk[16 + l] = (uint8_t)(lo | (hi << 4));
+        }
+        HBI_CHECK_EQ_INT(hbi_quant_dequantize_to_fp32(HBI_DTYPE_Q4_K, blk, 256, NULL, out), HBI_OK);
+        for (int idx = 0; idx < 256; ++idx) {
+            int sb = idx / 32;
+            int chunk = idx / 64;
+            int half = (idx % 64) >= 32;
+            int l = idx % 32;
+            int byte_idx = chunk * 32 + l;
+            int q4 = half ? ((byte_idx % 8) + 3) : (byte_idx % 8);
+            float expected = 0.5f * (float)(sb + 1) * (float)q4 - 0.25f * 1.0f;
+            HBI_CHECK(approx(out[idx], expected, 1e-6f));
+        }
+    }
+
+    /* 4. Q5_K (176 bytes): same as Q4_K with qh bits set for half==1 (+16) on chunk 2 (bits 4,5).
+     */
+    {
+        uint8_t blk[176] = {0};
+        blk[0] = 0x00u;
+        blk[1] = 0x38u; /* d = 0.5 */
+        blk[2] = 0x00u;
+        blk[3] = 0x34u; /* dmin = 0.25 */
+        for (int j = 0; j < 4; ++j) {
+            blk[4 + j] = (uint8_t)(j + 1);
+            blk[8 + j] = 1u;
+            blk[12 + j] = (uint8_t)(((uint32_t)(j + 5) & 0x0Fu) | (1u << 4));
+        }
+        memset(blk + 16u, 0x20u, 32u); /* bit 5 set everywhere -> chunk 2 high-half gains +16 */
+        for (int l = 0; l < 128; ++l) {
+            uint8_t lo = (uint8_t)(l % 8);
+            blk[48 + l] = (uint8_t)(lo | ((lo + 2u) << 4));
+        }
+        HBI_CHECK_EQ_INT(hbi_quant_dequantize_to_fp32(HBI_DTYPE_Q5_K, blk, 256, NULL, out), HBI_OK);
+        for (int idx = 0; idx < 256; ++idx) {
+            int sb = idx / 32;
+            int chunk = idx / 64;
+            int half = (idx % 64) >= 32;
+            int l = idx % 32;
+            int byte_idx = chunk * 32 + l;
+            int q4 = half ? ((byte_idx % 8) + 2) : (byte_idx % 8);
+            int bit5 = (chunk == 2 && half == 1) ? 16 : 0;
+            float expected = 0.5f * (float)(sb + 1) * (float)(q4 + bit5) - 0.25f * 1.0f;
+            HBI_CHECK(approx(out[idx], expected, 1e-6f));
+        }
+    }
+
+    /* 5. Q6_K (210 bytes): d=0.5 (0x3800), sc[s] = (s%2 ? 2 : -1), ql=0x21, qh=0xE4 ->
+     * q=(37/19/..). */
+    {
+        uint8_t blk[210] = {0};
+        memset(blk, 0x52u, 128u);       /* ql: lo=2, hi=5 */
+        memset(blk + 128u, 0xE4u, 64u); /* qh shifts: 0->0, 2->1, 4->2, 6->3 */
+        for (int s = 0; s < 16; ++s) {
+            blk[192 + s] = (uint8_t)(int8_t)((s % 2) ? 2 : -1);
+        }
+        blk[208] = 0x00u;
+        blk[209] = 0x38u; /* d = 0.5 */
+        HBI_CHECK_EQ_INT(hbi_quant_dequantize_to_fp32(HBI_DTYPE_Q6_K, blk, 256, NULL, out), HBI_OK);
+        for (int idx = 0; idx < 256; ++idx) {
+            int qtr = (idx % 128) / 32; /* 0..3 */
+            int nib = (qtr < 2) ? 2 : 5;
+            int hi2 = qtr;
+            int q6 = (nib | (hi2 << 4)) - 32;
+            int sb = idx / 16;
+            int8_t sc = (sb % 2) ? 2 : -1;
+            float expected = 0.5f * (float)sc * (float)q6;
+            HBI_CHECK(approx(out[idx], expected, 1e-6f));
+        }
+    }
+
+    /* 6. Q8_K (292 bytes): float d=0.25, qs[j] = (j % 25) - 12. */
+    {
+        uint8_t blk[292] = {0};
+        float d = 0.25f;
+        memcpy(blk, &d, 4);
+        for (int j = 0; j < 256; ++j) {
+            blk[4 + j] = (uint8_t)(int8_t)((j % 25) - 12);
+        }
+        HBI_CHECK_EQ_INT(hbi_quant_dequantize_to_fp32(HBI_DTYPE_Q8_K, blk, 256, NULL, out), HBI_OK);
+        for (int j = 0; j < 256; ++j) {
+            HBI_CHECK(approx(out[j], 0.25f * (float)((j % 25) - 12), 1e-6f));
+        }
+    }
+
+    /* Require multiple of 256 elements for K-quants. */
+    uint8_t scratch[300] = {0};
+    HBI_CHECK(hbi_quant_dequantize_to_fp32(HBI_DTYPE_Q4_K, scratch, 128, NULL, out) ==
+              HBI_ERR_INVALID_ARG);
+    HBI_CHECK(hbi_quant_dequantize_to_fp32(HBI_DTYPE_Q6_K, scratch, 255, NULL, out) ==
+              HBI_ERR_INVALID_ARG);
+}
+
+static void test_iq_unsupported_errors(void) {
+    uint8_t blk[256] = {0};
+    float out[256] = {0};
+    const hbi_dtype iq_types[] = {HBI_DTYPE_IQ2_XXS, HBI_DTYPE_IQ2_XS, HBI_DTYPE_IQ3_XXS,
+                                  HBI_DTYPE_IQ1_S,   HBI_DTYPE_IQ4_NL, HBI_DTYPE_IQ3_S,
+                                  HBI_DTYPE_IQ2_S,   HBI_DTYPE_IQ4_XS, HBI_DTYPE_IQ1_M};
+    for (size_t i = 0; i < sizeof(iq_types) / sizeof(iq_types[0]); ++i) {
+        hbi_error_clear();
+        hbi_status st = hbi_quant_dequantize_to_fp32(iq_types[i], blk, 256, NULL, out);
+        HBI_CHECK_EQ_INT(st, HBI_ERR_UNSUPPORTED);
+        char msg[256];
+        hbi_error_format(msg, sizeof(msg));
+        HBI_CHECK(strstr(msg, hbi_dtype_str(iq_types[i])) != NULL);
+    }
+}
+
 static void test_legacy_quantize_roundtrip(void) {
     /* Two blocks (64 elements) of deterministic pseudo-random floats in [-2, 2]. */
     float src[64];
@@ -314,6 +513,9 @@ int main(void) {
     HBI_RUN(test_int8_not_implemented);
     HBI_RUN(test_legacy_hand_blocks);
     HBI_RUN(test_legacy_quantize_roundtrip);
+    HBI_RUN(test_kquant_scale_min_k4);
+    HBI_RUN(test_kquant_hand_blocks);
+    HBI_RUN(test_iq_unsupported_errors);
     HBI_RUN(test_selftest);
     return HBI_TEST_END();
 }

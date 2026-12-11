@@ -359,6 +359,226 @@ void hbi_quantize_row_q5_1(const float *src, void *dst, size_t n_elems) {
     }
 }
 
+/* ── K-Quant 256-element super-block dequantizers ────────────────────────── */
+
+void hbi_get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
+    if (j < 4) {
+        *d = q[j] & 63u;
+        *m = q[j + 4] & 63u;
+    } else {
+        *d = (uint8_t)(((uint32_t)q[j + 4] & 0x0Fu) | (((uint32_t)(q[j - 4] >> 6)) << 4));
+        *m = (uint8_t)(((uint32_t)q[j + 4] >> 4) | (((uint32_t)(q[j] >> 6)) << 4));
+    }
+}
+
+void hbi_dequantize_row_q2_k(const void *src, float *dst, size_t n_elems) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t nb = n_elems / 256u;
+    for (size_t i = 0; i < nb; ++i) {
+        const uint8_t *blk = p + i * 84u;
+        const uint8_t *scales = blk;
+        const uint8_t *q = blk + 16u;
+        float d = fp16_to_fp32(read_le_u16(blk + 80u));
+        float min = fp16_to_fp32(read_le_u16(blk + 82u));
+        float *y = dst + i * 256u;
+
+        int is = 0;
+        for (int n = 0; n < 256; n += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc = scales[is++];
+                float dl = d * (float)(sc & 0x0Fu);
+                float ml = min * (float)(sc >> 4);
+                for (int l = 0; l < 16; ++l) {
+                    *y++ = dl * (float)((int)((q[l] >> shift) & 3u)) - ml;
+                }
+
+                sc = scales[is++];
+                dl = d * (float)(sc & 0x0Fu);
+                ml = min * (float)(sc >> 4);
+                for (int l = 0; l < 16; ++l) {
+                    *y++ = dl * (float)((int)((q[l + 16] >> shift) & 3u)) - ml;
+                }
+                shift += 2;
+            }
+            q += 32;
+        }
+    }
+}
+
+void hbi_dequantize_row_q3_k(const void *src, float *dst, size_t n_elems) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t nb = n_elems / 256u;
+    for (size_t i = 0; i < nb; ++i) {
+        const uint8_t *blk = p + i * 110u;
+        const uint8_t *hm = blk;
+        const uint8_t *q = blk + 32u;
+        const uint8_t *scales_bytes = blk + 96u;
+        float d_all = fp16_to_fp32(read_le_u16(blk + 108u));
+        float *y = dst + i * 256u;
+
+        uint32_t aux[4];
+        for (int k = 0; k < 3; ++k) {
+            aux[k] = read_le_u32(scales_bytes + k * 4);
+        }
+        uint32_t tmp = aux[2];
+        const uint32_t kmask1 = 0x03030303u;
+        const uint32_t kmask2 = 0x0f0f0f0fu;
+        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+        int8_t scales[16];
+        for (int k = 0; k < 4; ++k) {
+            for (int b = 0; b < 4; ++b) {
+                uint8_t byte_val = (uint8_t)((aux[k] >> (b * 8)) & 0xFFu);
+                scales[k * 4 + b] = (int8_t)((int)byte_val - 32);
+            }
+        }
+
+        int is = 0;
+        uint8_t m = 1u;
+        for (int n = 0; n < 256; n += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                float dl = d_all * (float)scales[is++];
+                for (int l = 0; l < 16; ++l) {
+                    int q2 = (int)((q[l] >> shift) & 3u);
+                    int sub = (hm[l] & m) ? 0 : 4;
+                    *y++ = dl * (float)(q2 - sub);
+                }
+                dl = d_all * (float)scales[is++];
+                for (int l = 0; l < 16; ++l) {
+                    int q2 = (int)((q[l + 16] >> shift) & 3u);
+                    int sub = (hm[l + 16] & m) ? 0 : 4;
+                    *y++ = dl * (float)(q2 - sub);
+                }
+                shift += 2;
+                m = (uint8_t)(m << 1);
+            }
+            q += 32;
+        }
+    }
+}
+
+void hbi_dequantize_row_q4_k(const void *src, float *dst, size_t n_elems) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t nb = n_elems / 256u;
+    for (size_t i = 0; i < nb; ++i) {
+        const uint8_t *blk = p + i * 144u;
+        float d = fp16_to_fp32(read_le_u16(blk));
+        float min = fp16_to_fp32(read_le_u16(blk + 2u));
+        const uint8_t *scales = blk + 4u;
+        const uint8_t *q = blk + 16u;
+        float *y = dst + i * 256u;
+
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc = 0, m = 0;
+            hbi_get_scale_min_k4(is + 0, scales, &sc, &m);
+            float d1 = d * (float)sc;
+            float m1 = min * (float)m;
+            hbi_get_scale_min_k4(is + 1, scales, &sc, &m);
+            float d2 = d * (float)sc;
+            float m2 = min * (float)m;
+            for (int l = 0; l < 32; ++l) {
+                *y++ = d1 * (float)(q[l] & 0x0Fu) - m1;
+            }
+            for (int l = 0; l < 32; ++l) {
+                *y++ = d2 * (float)(q[l] >> 4) - m2;
+            }
+            q += 32;
+            is += 2;
+        }
+    }
+}
+
+void hbi_dequantize_row_q5_k(const void *src, float *dst, size_t n_elems) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t nb = n_elems / 256u;
+    for (size_t i = 0; i < nb; ++i) {
+        const uint8_t *blk = p + i * 176u;
+        float d = fp16_to_fp32(read_le_u16(blk));
+        float min = fp16_to_fp32(read_le_u16(blk + 2u));
+        const uint8_t *scales = blk + 4u;
+        const uint8_t *qh = blk + 16u;
+        const uint8_t *ql = blk + 48u;
+        float *y = dst + i * 256u;
+
+        int is = 0;
+        uint8_t u1 = 1u;
+        uint8_t u2 = 2u;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc = 0, m = 0;
+            hbi_get_scale_min_k4(is + 0, scales, &sc, &m);
+            float d1 = d * (float)sc;
+            float m1 = min * (float)m;
+            hbi_get_scale_min_k4(is + 1, scales, &sc, &m);
+            float d2 = d * (float)sc;
+            float m2 = min * (float)m;
+            for (int l = 0; l < 32; ++l) {
+                int q5 = (int)(ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16 : 0);
+                *y++ = d1 * (float)q5 - m1;
+            }
+            for (int l = 0; l < 32; ++l) {
+                int q5 = (int)(ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0);
+                *y++ = d2 * (float)q5 - m2;
+            }
+            ql += 32;
+            is += 2;
+            u1 = (uint8_t)(u1 << 2);
+            u2 = (uint8_t)(u2 << 2);
+        }
+    }
+}
+
+void hbi_dequantize_row_q6_k(const void *src, float *dst, size_t n_elems) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t nb = n_elems / 256u;
+    for (size_t i = 0; i < nb; ++i) {
+        const uint8_t *blk = p + i * 210u;
+        const uint8_t *ql = blk;
+        const uint8_t *qh = blk + 128u;
+        const int8_t *sc = (const int8_t *)(blk + 192u);
+        float d = fp16_to_fp32(read_le_u16(blk + 208u));
+        float *y = dst + i * 256u;
+
+        for (int n = 0; n < 256; n += 128) {
+            for (int l = 0; l < 32; ++l) {
+                int is = l / 16;
+                int8_t q1 = (int8_t)(((ql[l + 0] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32);
+                int8_t q2 = (int8_t)(((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32);
+                int8_t q3 = (int8_t)(((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32);
+                int8_t q4 = (int8_t)(((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32);
+                y[l + 0] = d * (float)sc[is + 0] * (float)q1;
+                y[l + 32] = d * (float)sc[is + 2] * (float)q2;
+                y[l + 64] = d * (float)sc[is + 4] * (float)q3;
+                y[l + 96] = d * (float)sc[is + 6] * (float)q4;
+            }
+            y += 128;
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+    }
+}
+
+void hbi_dequantize_row_q8_k(const void *src, float *dst, size_t n_elems) {
+    const uint8_t *p = (const uint8_t *)src;
+    size_t nb = n_elems / 256u;
+    for (size_t i = 0; i < nb; ++i) {
+        const uint8_t *blk = p + i * 292u;
+        uint32_t d_bits = read_le_u32(blk);
+        float d = 0.0f;
+        memcpy(&d, &d_bits, sizeof(d));
+        const int8_t *qs = (const int8_t *)(blk + 4u);
+        float *y = dst + i * 256u;
+        for (size_t j = 0; j < 256u; ++j) {
+            y[j] = d * (float)qs[j];
+        }
+    }
+}
+
 /* ── MXFP4 ────────────────────────────────────────────────────────────────── */
 
 /* The 16 E2M1 code points (sign,exp2,mant1). Index = 4-bit code. The magnitude
@@ -480,6 +700,31 @@ hbi_status hbi_quant_dequantize_to_fp32(hbi_dtype src_dtype, const void *src, si
             hbi_dequantize_row_q5_0(src, dst, n_elems);
         } else {
             hbi_dequantize_row_q5_1(src, dst, n_elems);
+        }
+        return HBI_OK;
+    case HBI_DTYPE_Q2_K:
+    case HBI_DTYPE_Q3_K:
+    case HBI_DTYPE_Q4_K:
+    case HBI_DTYPE_Q5_K:
+    case HBI_DTYPE_Q6_K:
+    case HBI_DTYPE_Q8_K:
+        if ((n_elems % 256u) != 0u) {
+            return HBI_ERR_SETF(HBI_ERR_INVALID_ARG, 0,
+                                "dequant: %s requires multiple of 256 elements (got %zu)",
+                                hbi_dtype_str(src_dtype), n_elems);
+        }
+        if (src_dtype == HBI_DTYPE_Q2_K) {
+            hbi_dequantize_row_q2_k(src, dst, n_elems);
+        } else if (src_dtype == HBI_DTYPE_Q3_K) {
+            hbi_dequantize_row_q3_k(src, dst, n_elems);
+        } else if (src_dtype == HBI_DTYPE_Q4_K) {
+            hbi_dequantize_row_q4_k(src, dst, n_elems);
+        } else if (src_dtype == HBI_DTYPE_Q5_K) {
+            hbi_dequantize_row_q5_k(src, dst, n_elems);
+        } else if (src_dtype == HBI_DTYPE_Q6_K) {
+            hbi_dequantize_row_q6_k(src, dst, n_elems);
+        } else {
+            hbi_dequantize_row_q8_k(src, dst, n_elems);
         }
         return HBI_OK;
     default:

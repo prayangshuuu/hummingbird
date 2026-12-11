@@ -10,7 +10,18 @@ import json
 import sys
 
 
-TARGET_TYPES = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0"}
+TARGET_TYPES = {
+    "Q4_0",
+    "Q4_1",
+    "Q5_0",
+    "Q5_1",
+    "Q8_0",
+    "Q2_K",
+    "Q3_K",
+    "Q4_K",
+    "Q5_K",
+    "Q6_K",
+}
 
 
 def main() -> int:
@@ -38,15 +49,18 @@ def main() -> int:
     dumped = []
     seen_types = set()
 
+    # First pass: take up to 2 tensors of each distinct quant type present, capped by max_tensors.
+    per_type_count: dict[str, int] = {}
     for tensor in reader.tensors:
         tname = tensor.tensor_type.name
         if tname not in TARGET_TYPES:
             continue
-        if len(dumped) >= args.max_tensors and tname in seen_types:
+        cnt = per_type_count.get(tname, 0)
+        if cnt >= 2 and len(dumped) >= args.max_tensors:
             continue
         deq = gguf.dequantize(tensor.data, tensor.tensor_type).reshape(-1)
         take = min(args.count, int(deq.shape[0]))
-        take = (take // 32) * 32
+        take = (take // 256) * 256 if tname.endswith("_K") else (take // 32) * 32
         if take == 0:
             continue
         vals = [float(x) for x in deq[:take]]
@@ -56,9 +70,8 @@ def main() -> int:
             "count": take,
             "values": vals,
         })
+        per_type_count[tname] = cnt + 1
         seen_types.add(tname)
-        if len(dumped) >= args.max_tensors and len(seen_types) >= 2:
-            break
 
     if not dumped:
         print(f"ERROR: no tensors with types {sorted(TARGET_TYPES)} found in {args.gguf_path}",

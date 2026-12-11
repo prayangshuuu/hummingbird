@@ -64,6 +64,19 @@ void hbi_quantize_row_q4_1(const float *src, void *dst, size_t n_elems);
 void hbi_quantize_row_q5_0(const float *src, void *dst, size_t n_elems);
 void hbi_quantize_row_q5_1(const float *src, void *dst, size_t n_elems);
 
+/* Unpack 6-bit scale and min for sub-block `j` (`0..7`) from `Q4_K`/`Q5_K`
+ * `scales[12]` bytes. */
+void hbi_get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m);
+
+/* Reference row dequantizers for GGUF 256-element K-quant super-blocks.
+ * Require `n_elems > 0` and `(n_elems % 256) == 0`. */
+void hbi_dequantize_row_q2_k(const void *src, float *dst, size_t n_elems);
+void hbi_dequantize_row_q3_k(const void *src, float *dst, size_t n_elems);
+void hbi_dequantize_row_q4_k(const void *src, float *dst, size_t n_elems);
+void hbi_dequantize_row_q5_k(const void *src, float *dst, size_t n_elems);
+void hbi_dequantize_row_q6_k(const void *src, float *dst, size_t n_elems);
+void hbi_dequantize_row_q8_k(const void *src, float *dst, size_t n_elems);
+
 /* ── MXFP4 validation ────────────────────────────────────────────────────────
  *
  * Validate that `meta` is consistent with an MXFP4 tensor of `n_elems` elements.
