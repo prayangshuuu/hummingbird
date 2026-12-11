@@ -116,6 +116,11 @@ static int check_gguf_against_json(const char *gguf_path, const char *json_path)
     return failures == 0 ? 0 : 1;
 }
 
+typedef struct gguf_auto_case {
+    const char *rel_gguf;
+    const char *json_path;
+} gguf_auto_case;
+
 int main(int argc, char **argv) {
     hbi_error_clear();
     if (argc == 3 && strcmp(argv[1], "--auto") != 0) {
@@ -132,7 +137,34 @@ int main(int argc, char **argv) {
         hbi_path_exists(json_env)) {
         return check_gguf_against_json(gguf_env, json_env);
     }
-    fprintf(stderr,
+
+    static const gguf_auto_case cases[] = {
+        {"qwen2.5-0.5b-instruct-gguf/qwen2.5-0.5b-instruct-q4_0.gguf",
+         "tests/conformance/expected_gguf_q4_0.json"},
+        {"qwen2.5-0.5b-instruct-gguf/qwen2.5-0.5b-instruct-q5_0.gguf",
+         "tests/conformance/expected_gguf_q5_0.json"},
+        {"qwen2.5-0.5b-instruct-gguf/qwen2.5-0.5b-instruct-q8_0.gguf",
+         "tests/conformance/expected_gguf_q8_0.json"},
+    };
+    int ran = 0;
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char gguf_path[1024];
+        snprintf(gguf_path, sizeof(gguf_path), "%s/%s", models_dir, cases[i].rel_gguf);
+        if (!hbi_path_exists(gguf_path) || !hbi_path_exists(cases[i].json_path)) {
+            continue;
+        }
+        printf("=== %s ===\n", gguf_path);
+        ran++;
+        if (check_gguf_against_json(gguf_path, cases[i].json_path) != 0) {
+            failures++;
+        }
+    }
+    if (ran == 0) {
+        fprintf(
+            stderr,
             "models_quant_gguf skipped: no GGUF model + oracle JSON present in HB_MODELS_DIR\n");
-    return 77;
+        return 77;
+    }
+    return failures == 0 ? 0 : 1;
 }
