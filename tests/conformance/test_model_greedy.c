@@ -101,7 +101,7 @@ static int verify_model_against_expected(const char *model_dir, const char *expe
         const hbi_json_value *jgreedy = hbi_json_object_get(item, "greedy_ids");
 
         size_t nm = hbi_json_array_count(jmsgs);
-        hb_chat_message msgs[16];
+        hb_chat_message msgs[16] = {0};
         if (nm > 16u) {
             failures++;
             continue;
@@ -112,15 +112,16 @@ static int verify_model_against_expected(const char *model_dir, const char *expe
             msgs[m].content = hbi_json_as_string(hbi_json_object_get(jm, "content"));
         }
 
-        char prompt_buf[16384];
+        char prompt_buf[16384] = {0};
         size_t plen = 0u;
-        if (hb_x_chat_format(model, msgs, nm, 1, prompt_buf, sizeof(prompt_buf), &plen) != HB_OK) {
+        if (hb_x_chat_format(model, nm > 0u ? msgs : NULL, nm, 1, prompt_buf, sizeof(prompt_buf),
+                             &plen) != HB_OK) {
             fprintf(stderr, "FAIL [%s/%s]: chat format failed\n", model_dir, pname);
             failures++;
             continue;
         }
 
-        uint32_t in_ids[4096];
+        uint32_t in_ids[4096] = {0};
         uint32_t n_in = 0u;
         if (hb_x_tokenize(model, prompt_buf, 0, in_ids, 4096u, &n_in) != HB_OK) {
             fprintf(stderr, "FAIL [%s/%s]: tokenize failed\n", model_dir, pname);
@@ -151,7 +152,13 @@ static int verify_model_against_expected(const char *model_dir, const char *expe
         }
 
         uint32_t exp_steps = (uint32_t)hbi_json_array_count(jgreedy);
-        uint32_t out_ids[128];
+        uint32_t out_ids[128] = {0};
+        if (exp_steps > HB_ARRAY_LEN(out_ids)) {
+            fprintf(stderr, "FAIL [%s/%s]: exp_steps %u > buffer %zu\n", model_dir, pname,
+                    exp_steps, HB_ARRAY_LEN(out_ids));
+            failures++;
+            continue;
+        }
         uint32_t out_n = 0u;
         uint32_t out_vocab = 0u;
         hb_generate_params gp;

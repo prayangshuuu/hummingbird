@@ -647,7 +647,7 @@ static void test_chat_templates_golden_and_detect(void) {
                      "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.");
     HBI_CHECK(hbi_chat_template_default_system(qwen3_ct) == NULL);
 
-    char def_buf[512];
+    char def_buf[512] = {0};
     size_t def_len = 0u;
     HBI_CHECK_EQ_INT(hbi_chat_format_with_default(HBI_CHAT_TEMPLATE_CHATML, "DefSys", &one, 1u,
                                                   true, NULL, def_buf, sizeof(def_buf), &def_len),
@@ -874,7 +874,7 @@ static void test_chat_stop_tokens_union_and_bos_guard(void) {
     char cbuf[1024];
     size_t nr;
     while ((nr = fread(cbuf, 1u, sizeof(cbuf), src_tj)) > 0u) {
-        fwrite(cbuf, 1u, nr, fzj);
+        HBI_CHECK_EQ_INT((int)fwrite(cbuf, 1u, nr, fzj), (int)nr);
     }
     fclose(src_tj);
     fclose(fzj);

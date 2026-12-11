@@ -456,7 +456,7 @@ hbi_status hbi_chat_format_with_default(hbi_chat_template_id id, const char *def
         return hbi_chat_format(id, msgs, n, add_generation_prompt, out, cap, out_len);
     }
     size_t eff_n = n + 1u;
-    hbi_chat_message stack_msgs[32];
+    hbi_chat_message stack_msgs[32] = {0};
     hbi_chat_message *heap_msgs = NULL;
     hbi_chat_message *dst = stack_msgs;
     if (eff_n > 32u) {

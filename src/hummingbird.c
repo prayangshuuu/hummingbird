@@ -809,8 +809,8 @@ hb_status hb_x_chat_format(const hb_model *m, const hb_chat_message *msgs, size_
         HBI_ERR_SET(HBI_ERR_INVALID_ARG, 0, "hb_x_chat_format: NULL arg");
         return HB_ERR_INVALID_ARG;
     }
-    hbi_chat_message stack_msgs[32];
-    hbi_chat_message *im = stack_msgs;
+    hbi_chat_message stack_msgs[32] = {0};
+    hbi_chat_message *im = (n > 0u) ? stack_msgs : NULL;
     if (n > 32u) {
         im = (hbi_chat_message *)hbi_alloc(m->allocator, n * sizeof(hbi_chat_message), 8,
                                            HBI_MEM_SCRATCH);
