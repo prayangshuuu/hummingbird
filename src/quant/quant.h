@@ -47,6 +47,23 @@ extern "C" {
 hbi_status hbi_quant_dequantize_to_fp32(hbi_dtype src_dtype, const void *src, size_t n_elems,
                                         const hbi_quant_meta *meta, float *dst);
 
+/* Reference row quantizers / dequantizers for GGUF 32-element block types.
+ * Require `n_elems > 0` and `(n_elems % 32) == 0`. */
+hbi_status hbi_quant_quantize_from_fp32(hbi_dtype dst_dtype, const float *src, size_t n_elems,
+                                        void *dst, size_t dst_bytes);
+
+void hbi_dequantize_row_q8_0(const void *src, float *dst, size_t n_elems);
+void hbi_dequantize_row_q4_0(const void *src, float *dst, size_t n_elems);
+void hbi_dequantize_row_q4_1(const void *src, float *dst, size_t n_elems);
+void hbi_dequantize_row_q5_0(const void *src, float *dst, size_t n_elems);
+void hbi_dequantize_row_q5_1(const void *src, float *dst, size_t n_elems);
+
+void hbi_quantize_row_q8_0(const float *src, void *dst, size_t n_elems);
+void hbi_quantize_row_q4_0(const float *src, void *dst, size_t n_elems);
+void hbi_quantize_row_q4_1(const float *src, void *dst, size_t n_elems);
+void hbi_quantize_row_q5_0(const float *src, void *dst, size_t n_elems);
+void hbi_quantize_row_q5_1(const float *src, void *dst, size_t n_elems);
+
 /* ── MXFP4 validation ────────────────────────────────────────────────────────
  *
  * Validate that `meta` is consistent with an MXFP4 tensor of `n_elems` elements.

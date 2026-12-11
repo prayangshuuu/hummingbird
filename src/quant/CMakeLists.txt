@@ -6,6 +6,9 @@ target_include_directories(hb_quant
     PUBLIC "${HB_SRC_DIR}" "${HB_INCLUDE_DIR}")
 
 target_link_libraries(hb_quant PUBLIC hb_common hb_tensor)
+if(UNIX)
+    target_link_libraries(hb_quant PUBLIC m)
+endif()
 
 hb_apply_common(hb_quant)
 
