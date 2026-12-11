@@ -22,6 +22,11 @@ add_executable(bench_forward bench_forward.c)
 target_link_libraries(bench_forward PRIVATE hummingbird::hummingbird)
 hb_apply_common(bench_forward)
 
+# SIMD dot microbenchmark (PROMT 26)
+add_executable(bench_simd bench_simd.c)
+target_link_libraries(bench_simd PRIVATE hb_kernel)
+hb_apply_common(bench_simd)
+
 # Memory Planner baselines (RFC-005)
 add_executable(bench_planner bench_planner.c)
 target_link_libraries(bench_planner PRIVATE hummingbird::hummingbird)

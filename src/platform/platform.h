@@ -64,12 +64,21 @@ size_t hbi_page_size(void);
 /* ── CPU / system topology query ────────────────────────────────────────────
  * A snapshot of the host, filled once and cheap to copy. The device module
  * turns this into its capability report; nothing here interprets it. */
+typedef enum hbi_cpu_feature_flags {
+    HBI_CPU_FEAT_NONE = 0u,
+    HBI_CPU_FEAT_NEON = 1u << 0,
+    HBI_CPU_FEAT_AVX2 = 1u << 1,
+    HBI_CPU_FEAT_FMA = 1u << 2,
+    HBI_CPU_FEAT_AVX512F = 1u << 3
+} hbi_cpu_feature_flags;
+
 typedef struct hbi_cpu_info {
     int logical_cores;     /* schedulable hardware threads (>= 1) */
     int physical_cores;    /* physical cores, or == logical if unknown */
     size_t page_size;      /* bytes */
     size_t cacheline_size; /* bytes; 64 assumed if the OS won't say */
     char arch[16];         /* "x86_64", "aarch64", "unknown", ... */
+    uint32_t features;     /* bitmask of hbi_cpu_feature_flags */
 } hbi_cpu_info;
 
 /* Fill *out with the host CPU snapshot. Returns HBI_OK, or HBI_ERR_INVALID_ARG

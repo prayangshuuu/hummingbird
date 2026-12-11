@@ -204,6 +204,75 @@ size_t hbi_page_size(void) {
  * CPU / system query
  * ════════════════════════════════════════════════════════════════════════ */
 
+#if defined(_WIN32)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
+
+static uint32_t detect_cpu_features(void) {
+    uint32_t feats = HBI_CPU_FEAT_NONE;
+#if defined(__aarch64__) || defined(__ARM_NEON) || defined(_M_ARM64)
+    feats |= HBI_CPU_FEAT_NEON;
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+#if defined(_WIN32)
+    int regs[4] = {0};
+    __cpuid(regs, 0);
+    unsigned int max_leaf = (unsigned int)regs[0];
+#else
+    unsigned int max_leaf = __get_cpuid_max(0, NULL);
+#endif
+    if (max_leaf >= 1u) {
+#if defined(_WIN32)
+        __cpuid(regs, 1);
+        eax = (unsigned int)regs[0];
+        ebx = (unsigned int)regs[1];
+        ecx = (unsigned int)regs[2];
+        edx = (unsigned int)regs[3];
+#else
+        __cpuid(1, eax, ebx, ecx, edx);
+#endif
+        (void)eax;
+        (void)ebx;
+        (void)edx;
+        bool has_osxsave = (ecx & (1u << 27)) != 0u;
+        bool has_avx = (ecx & (1u << 28)) != 0u;
+        bool has_fma = (ecx & (1u << 12)) != 0u;
+        uint64_t xcr0 = 0u;
+        if (has_osxsave) {
+#if defined(_WIN32)
+            xcr0 = _xgetbv(0);
+#else
+            unsigned int xlo = 0u, xhi = 0u;
+            __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+            xcr0 = ((uint64_t)xhi << 32) | xlo;
+#endif
+        }
+        bool ymm_ok = has_osxsave && has_avx && ((xcr0 & 0x6u) == 0x6u);
+        bool zmm_ok = ymm_ok && ((xcr0 & 0xE0u) == 0xE0u);
+        if (ymm_ok && has_fma) {
+            feats |= HBI_CPU_FEAT_FMA;
+        }
+        if (ymm_ok && max_leaf >= 7u) {
+#if defined(_WIN32)
+            __cpuidex(regs, 7, 0);
+            ebx = (unsigned int)regs[1];
+#else
+            __cpuid_count(7, 0, eax, ebx, ecx, edx);
+#endif
+            if ((ebx & (1u << 5)) != 0u) {
+                feats |= HBI_CPU_FEAT_AVX2;
+            }
+            if (zmm_ok && (ebx & (1u << 16)) != 0u) {
+                feats |= HBI_CPU_FEAT_AVX512F;
+            }
+        }
+    }
+#endif
+    return feats;
+}
+
 hbi_status hbi_cpu_query(hbi_cpu_info *out) {
     if (out == NULL) {
         return HBI_ERR_INVALID_ARG;
@@ -212,6 +281,7 @@ hbi_status hbi_cpu_query(hbi_cpu_info *out) {
     out->page_size = hbi_page_size();
     out->cacheline_size = 64;
     snprintf(out->arch, sizeof(out->arch), "%s", HBI_ARCH_STR);
+    out->features = detect_cpu_features();
 
 #if defined(_WIN32)
     {

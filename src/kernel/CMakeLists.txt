@@ -6,7 +6,7 @@
 # Layer 4. Depends on common, platform, tensor, memory. Never on `backend` (a
 # backend depends on kernel, not the reverse — see 03-dependency-graph.md).
 
-add_library(hb_kernel STATIC kernel.c cpu_parallel.c)
+add_library(hb_kernel STATIC kernel.c cpu_parallel.c cpu_simd/cpu_simd.c)
 add_library(hummingbird::kernel ALIAS hb_kernel)
 
 target_include_directories(hb_kernel
@@ -28,4 +28,13 @@ if(HB_BUILD_TESTS)
     hb_apply_common(test_cpu_parallel)
     add_test(NAME cpu_parallel COMMAND test_cpu_parallel)
     set_tests_properties(cpu_parallel PROPERTIES LABELS unit)
+
+    add_executable(test_cpu_simd cpu_simd/cpu_simd_test.c)
+    target_link_libraries(test_cpu_simd PRIVATE hb_kernel hb_test_support)
+    if(UNIX)
+        target_link_libraries(test_cpu_simd PRIVATE m)
+    endif()
+    hb_apply_common(test_cpu_simd)
+    add_test(NAME cpu_simd COMMAND test_cpu_simd)
+    set_tests_properties(cpu_simd PROPERTIES LABELS unit)
 endif()

@@ -8,6 +8,7 @@
 
 #include "adapter/adapter_internal.h"
 #include "kernel/cpu_parallel.h"
+#include "kernel/cpu_simd/cpu_simd.h"
 #include "kv/kv.h"
 #include "logging/logging.h"
 #include "memory/memory.h"
@@ -125,18 +126,16 @@ static void ref_rope_head(float *x, uint32_t head_dim, uint32_t pos, float theta
     }
 }
 
-static void ref_linear(const float *x, const float *W, float *out, uint32_t M, uint32_t K) {
+static void ref_linear(const hbi_cpu_simd_ops *simd, const float *x, const float *W, float *out,
+                       uint32_t M, uint32_t K) {
+    hbi_dot_f32_fn dot_f32 = simd->dot_f32;
     for (uint32_t m = 0; m < M; m++) {
-        float acc = 0.0f;
-        const float *row = W + (size_t)m * K;
-        for (uint32_t k = 0; k < K; k++) {
-            acc += x[k] * row[k];
-        }
-        out[m] = acc;
+        out[m] = dot_f32(x, W + (size_t)m * K, K);
     }
 }
 
 typedef struct linear_task_ctx {
+    const hbi_cpu_simd_ops *simd;
     const float *x;
     const float *W;
     float *out;
@@ -146,36 +145,35 @@ typedef struct linear_task_ctx {
 static void linear_worker(void *user, size_t start, size_t end, int worker_id) {
     HB_UNUSED(worker_id);
     const linear_task_ctx *args = (const linear_task_ctx *)user;
+    hbi_dot_f32_fn dot_f32 = args->simd->dot_f32;
     const float *x = args->x;
     const float *W = args->W;
     float *out = args->out;
     uint32_t K = args->K;
     for (size_t m = start; m < end; m++) {
-        float acc = 0.0f;
-        const float *row = W + m * K;
-        for (uint32_t k = 0; k < K; k++) {
-            acc += x[k] * row[k];
-        }
-        out[m] = acc;
+        out[m] = dot_f32(x, W + m * K, K);
     }
 }
 
-static void parallel_linear(hbi_cpu_parallel *par, const float *x, const float *W, float *out,
-                            uint32_t M, uint32_t K) {
+static void parallel_linear(hbi_cpu_parallel *par, const hbi_cpu_simd_ops *simd, const float *x,
+                            const float *W, float *out, uint32_t M, uint32_t K) {
     if (!par || hbi_cpu_parallel_threads(par) <= 1) {
-        ref_linear(x, W, out, M, K);
+        ref_linear(simd, x, W, out, M, K);
         return;
     }
     size_t align = hbi_cpu_parallel_cacheline_bytes(par) / sizeof(float);
-    linear_task_ctx args = {.x = x, .W = W, .out = out, .K = K};
+    linear_task_ctx args = {.simd = simd, .x = x, .W = W, .out = out, .K = K};
     hbi_cpu_parallel_for(par, M, align, linear_worker, &args);
 }
 
-static void ref_attention_range(const float *q, const float *k, const float *v, float *out,
-                                uint32_t num_q, uint32_t num_kv, uint32_t head_dim, uint32_t kv_len,
-                                float *scores_scratch, uint32_t qh_start, uint32_t qh_end) {
+static void ref_attention_range(const hbi_cpu_simd_ops *simd, const float *q, const float *k,
+                                const float *v, float *out, uint32_t num_q, uint32_t num_kv,
+                                uint32_t head_dim, uint32_t kv_len, float *scores_scratch,
+                                uint32_t qh_start, uint32_t qh_end) {
     uint32_t q_per_kv = num_q / num_kv;
     float scale = 1.0f / sqrtf((float)head_dim);
+    hbi_dot_f32_fn dot_f32 = simd->dot_f32;
+    hbi_axpy_f32_fn axpy_f32 = simd->axpy_f32;
 
     for (uint32_t qh = qh_start; qh < qh_end; qh++) {
         uint32_t kvh = qh / q_per_kv;
@@ -185,11 +183,7 @@ static void ref_attention_range(const float *q, const float *k, const float *v, 
         float max_score = -1e30f;
         for (uint32_t t = 0; t < kv_len; t++) {
             const float *kt = k + (size_t)(t * num_kv + kvh) * head_dim;
-            float s = 0.0f;
-            for (uint32_t d = 0; d < head_dim; d++) {
-                s += qi[d] * kt[d];
-            }
-            s *= scale;
+            float s = dot_f32(qi, kt, head_dim) * scale;
             scores_scratch[t] = s;
             if (s > max_score) {
                 max_score = s;
@@ -209,15 +203,13 @@ static void ref_attention_range(const float *q, const float *k, const float *v, 
         memset(oi, 0, (size_t)head_dim * sizeof(float));
         for (uint32_t t = 0; t < kv_len; t++) {
             const float *vt = v + (size_t)(t * num_kv + kvh) * head_dim;
-            float w = scores_scratch[t];
-            for (uint32_t d = 0; d < head_dim; d++) {
-                oi[d] += w * vt[d];
-            }
+            axpy_f32(oi, vt, scores_scratch[t], head_dim);
         }
     }
 }
 
 typedef struct attn_task_ctx {
+    const hbi_cpu_simd_ops *simd;
     const float *q;
     const float *k;
     const float *v;
@@ -233,22 +225,23 @@ typedef struct attn_task_ctx {
 static void attn_worker(void *user, size_t start, size_t end, int worker_id) {
     const attn_task_ctx *args = (const attn_task_ctx *)user;
     float *scores = args->scores_buf + (size_t)worker_id * args->scores_stride;
-    ref_attention_range(args->q, args->k, args->v, args->out, args->num_q, args->num_kv,
+    ref_attention_range(args->simd, args->q, args->k, args->v, args->out, args->num_q, args->num_kv,
                         args->head_dim, args->kv_len, scores, (uint32_t)start, (uint32_t)end);
 }
 
-static void parallel_attention(llama_context *ctx, const float *q, const float *k, const float *v,
-                               float *out, uint32_t num_q, uint32_t num_kv, uint32_t head_dim,
-                               uint32_t kv_len) {
+static void parallel_attention(llama_context *ctx, const hbi_cpu_simd_ops *simd, const float *q,
+                               const float *k, const float *v, float *out, uint32_t num_q,
+                               uint32_t num_kv, uint32_t head_dim, uint32_t kv_len) {
     if (!ctx->parallel || hbi_cpu_parallel_threads(ctx->parallel) <= 1 || num_q <= 1u) {
-        ref_attention_range(q, k, v, out, num_q, num_kv, head_dim, kv_len, ctx->attn_scores, 0u,
-                            num_q);
+        ref_attention_range(simd, q, k, v, out, num_q, num_kv, head_dim, kv_len, ctx->attn_scores,
+                            0u, num_q);
         return;
     }
     size_t cache_floats = hbi_cpu_parallel_cacheline_bytes(ctx->parallel) / sizeof(float);
     size_t align_heads =
         (head_dim > 0u && head_dim < cache_floats) ? (cache_floats + head_dim - 1u) / head_dim : 1u;
     attn_task_ctx args = {
+        .simd = simd,
         .q = q,
         .k = k,
         .v = v,
@@ -331,6 +324,7 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
 
     uint32_t kv_len = pos + 1u;
     size_t kv_layer_stride = (size_t)ctx->max_seq * KH * HD;
+    const hbi_cpu_simd_ops *simd = hbi_cpu_simd_get();
 
     for (uint32_t layer = 0; layer < ctx->num_layers; layer++) {
         const llama_layer_weights *lw = &ctx->layers[layer];
@@ -351,9 +345,9 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
         }
 
         ref_rmsnorm(ctx->scratch_a, in_norm_w, ctx->scratch_b, H, eps);
-        parallel_linear(ctx->parallel, ctx->scratch_b, q_w, ctx->attn_q, QH * HD, H);
-        parallel_linear(ctx->parallel, ctx->scratch_b, k_w, ctx->attn_k, KH * HD, H);
-        parallel_linear(ctx->parallel, ctx->scratch_b, v_w, ctx->attn_v, KH * HD, H);
+        parallel_linear(ctx->parallel, simd, ctx->scratch_b, q_w, ctx->attn_q, QH * HD, H);
+        parallel_linear(ctx->parallel, simd, ctx->scratch_b, k_w, ctx->attn_k, KH * HD, H);
+        parallel_linear(ctx->parallel, simd, ctx->scratch_b, v_w, ctx->attn_v, KH * HD, H);
 
         if (ctx->has_qkv_bias) {
             const float *qb = (const float *)hbi_tensor_cdata(&lw->q_bias);
@@ -402,18 +396,19 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
         memcpy(k_cache + kv_pos_offset, ctx->attn_k, (size_t)KH * HD * sizeof(float));
         memcpy(v_cache + kv_pos_offset, ctx->attn_v, (size_t)KH * HD * sizeof(float));
 
-        parallel_attention(ctx, ctx->attn_q, k_cache, v_cache, ctx->attn_out, QH, KH, HD, kv_len);
-        parallel_linear(ctx->parallel, ctx->attn_out, o_w, ctx->scratch_b, H, QH * HD);
+        parallel_attention(ctx, simd, ctx->attn_q, k_cache, v_cache, ctx->attn_out, QH, KH, HD,
+                           kv_len);
+        parallel_linear(ctx->parallel, simd, ctx->attn_out, o_w, ctx->scratch_b, H, QH * HD);
 
         for (uint32_t i = 0; i < H; i++) {
             ctx->scratch_a[i] += ctx->scratch_b[i];
         }
 
         ref_rmsnorm(ctx->scratch_a, post_norm_w, ctx->scratch_b, H, eps);
-        parallel_linear(ctx->parallel, ctx->scratch_b, gate_w, ctx->scratch_c, IS, H);
-        parallel_linear(ctx->parallel, ctx->scratch_b, up_w, ctx->scratch_d, IS, H);
+        parallel_linear(ctx->parallel, simd, ctx->scratch_b, gate_w, ctx->scratch_c, IS, H);
+        parallel_linear(ctx->parallel, simd, ctx->scratch_b, up_w, ctx->scratch_d, IS, H);
         parallel_swiglu(ctx->parallel, ctx->scratch_c, ctx->scratch_d, IS);
-        parallel_linear(ctx->parallel, ctx->scratch_c, down_w, ctx->scratch_b, H, IS);
+        parallel_linear(ctx->parallel, simd, ctx->scratch_c, down_w, ctx->scratch_b, H, IS);
 
         for (uint32_t i = 0; i < H; i++) {
             ctx->scratch_a[i] += ctx->scratch_b[i];
@@ -433,7 +428,8 @@ static hbi_status forward_one_token(llama_context *ctx, uint32_t token_id, uint3
     if (!lm_head_w) {
         return HBI_ERR_SET(HBI_ERR_STATE, 0, "llama forward: lm_head not bound");
     }
-    parallel_linear(ctx->parallel, ctx->scratch_b, lm_head_w, ctx->logits, ctx->vocab_size, H);
+    parallel_linear(ctx->parallel, simd, ctx->scratch_b, lm_head_w, ctx->logits, ctx->vocab_size,
+                    H);
     return HBI_OK;
 }
 
